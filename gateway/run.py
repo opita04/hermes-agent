@@ -10461,27 +10461,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if plugin_handler:
                     user_args = event.get_command_args().strip()
                     from hermes_cli.invocation_attestation import (
+                        gateway_transport_attestation,
                         invocation_attestation_scope,
-                        unavailable_attestation,
                     )
                     from hermes_cli.profiles import get_active_profile_name
 
-                    _platform = source.platform.value if source.platform else "gateway"
-                    _principal = (
-                        f"{_platform}:account:{source.user_id}"
-                        if source.user_id else ""
-                    )
-                    _attestation = unavailable_attestation(
-                        surface="gateway",
+                    _attestation = gateway_transport_attestation(
+                        source=source,
                         session_id=_quick_key or "",
                         profile=getattr(source, "profile", None)
                         or get_active_profile_name() or "default",
-                        principal_subject=_principal,
-                        source={
-                            "platform": _platform,
-                            "account_id": str(source.user_id or ""),
-                            "chat_id": str(source.chat_id or ""),
-                        },
                     )
                     with invocation_attestation_scope(_attestation):
                         result = plugin_handler(user_args)
@@ -19740,27 +19729,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if _persist_user_timestamp_override is not None:
                     _conversation_kwargs["persist_user_timestamp"] = _persist_user_timestamp_override
                 from hermes_cli.invocation_attestation import (
+                    gateway_transport_attestation,
                     invocation_attestation_scope,
-                    unavailable_attestation,
                 )
                 from hermes_cli.profiles import get_active_profile_name
 
-                _platform = source.platform.value if source.platform else "gateway"
-                _principal = (
-                    f"{_platform}:account:{source.user_id}"
-                    if source.user_id else ""
-                )
-                _turn_attestation = unavailable_attestation(
-                    surface="gateway",
+                _turn_attestation = gateway_transport_attestation(
+                    source=source,
                     session_id=session_id or "",
                     profile=getattr(source, "profile", None)
                     or get_active_profile_name() or "default",
-                    principal_subject=_principal,
-                    source={
-                        "platform": _platform,
-                        "account_id": str(source.user_id or ""),
-                        "chat_id": str(source.chat_id or ""),
-                    },
                 )
                 with invocation_attestation_scope(_turn_attestation):
                     result = agent.run_conversation(

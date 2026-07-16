@@ -221,28 +221,25 @@ def test_relay_delivery_marker_is_wire_invisible():
     assert SessionSource.from_dict(src.to_dict()).delivered_via_upstream_relay is False
 
 
-def test_event_from_wire_sets_relay_delivery_marker():
-    """The relay transport stamps the marker on every event it rebuilds.
-
-    This is the authentic injection point: _event_from_wire only runs for frames
-    that arrived over the per-instance-authenticated relay WS.
-    """
+def test_event_from_wire_sets_marker_only_for_authenticated_transport():
+    """Only host-observed authenticated relay delivery stamps the marker."""
     from gateway.relay.ws_transport import _event_from_wire
 
-    event = _event_from_wire(
-        {
-            "text": "hello!",
-            "source": {
-                "platform": "discord",
-                "chat_id": "123",
-                "chat_type": "dm",
-                "user_id": "267171776755269633",
-                "user_name": "rewbs",
-            },
-        }
-    )
+    raw = {
+        "text": "hello!",
+        "source": {
+            "platform": "discord",
+            "chat_id": "123",
+            "chat_type": "dm",
+            "user_id": "267171776755269633",
+            "user_name": "rewbs",
+            "delivered_via_upstream_relay": True,
+        },
+    }
+    event = _event_from_wire(raw, delivered_via_authenticated_relay=True)
     assert event.source.platform is Platform.DISCORD
     assert event.source.delivered_via_upstream_relay is True
+    assert _event_from_wire(raw).source.delivered_via_upstream_relay is False
 
 
 def test_event_from_wire_stamps_routed_profile():

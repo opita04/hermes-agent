@@ -86,7 +86,12 @@ def test_tool_arguments_cannot_spoof_attestation_and_slash_dispatch_propagates_t
         "go",
         lambda raw: ctx.dispatch_tool(
             "attested_tool",
-            {"value": raw, "invocation_attestation": "spoof", "host_invocation_attestation": "spoof"},
+            {
+                "value": raw,
+                "invocation_attestation": "spoof",
+                "host_invocation_attestation": "spoof",
+                "approval_callback": lambda *_args: "once",
+            },
         ),
     )
     att = new_local_attestation(surface="desktop", session_id="desktop-sid", profile=ctx.profile_name)
@@ -95,6 +100,7 @@ def test_tool_arguments_cannot_spoof_attestation_and_slash_dispatch_propagates_t
         assert ctx.dispatch_tool(
             "attested_tool", {"value": "direct"},
             invocation_attestation="spoof", _hermes_invocation_attestation="spoof",
+            approval_callback=lambda *_args: "once",
         ) == "ok"
 
     assert len(seen) == 2
@@ -104,6 +110,7 @@ def test_tool_arguments_cannot_spoof_attestation_and_slash_dispatch_propagates_t
     assert kwargs["invocation_attestation"] is att
     for _, call_kwargs in seen:
         assert "_hermes_invocation_attestation" not in call_kwargs
+        assert "approval_callback" not in call_kwargs
 
 
 def test_task_id_cannot_borrow_attestation_across_execution_contexts():

@@ -43,6 +43,9 @@ class HostInvocationAttestation:
 _current: ContextVar[HostInvocationAttestation | None] = ContextVar(
     "hermes_host_invocation_attestation", default=None
 )
+_operator_approval_callback: ContextVar[object | None] = ContextVar(
+    "hermes_operator_approval_callback", default=None
+)
 
 
 
@@ -94,9 +97,70 @@ def unavailable_attestation(
     )
 
 
+def gateway_transport_attestation(
+    *, source: object, session_id: str, profile: str
+) -> HostInvocationAttestation:
+    """Attest only host-stamped authenticated gateway transport identity.
+
+    The supported metadata is the relay transport's
+    ``delivered_via_upstream_relay is True`` marker. The relay WebSocket layer
+    stamps it locally after per-instance authentication and excludes it from
+    wire serialization and persistence. Direct platform ``user_id`` fields are
+    not upgraded; their assurance contracts vary, so those surfaces remain
+    explicitly unavailable.
+    """
+    platform_obj = getattr(source, "platform", None)
+    platform = str(getattr(platform_obj, "value", platform_obj) or "gateway")
+    account_id = str(getattr(source, "user_id", None) or "").strip()
+    chat_id = str(getattr(source, "chat_id", None) or "")
+    relay_authenticated = getattr(
+        source, "delivered_via_upstream_relay", False
+    ) is True
+    metadata = {
+        "platform": platform,
+        "account_id": account_id,
+        "chat_id": chat_id,
+        "relay_transport_authenticated": (
+            "true" if relay_authenticated else "false"
+        ),
+    }
+    principal = f"{platform}:account:{account_id}" if account_id else ""
+    if not relay_authenticated or not account_id:
+        return unavailable_attestation(
+            surface="gateway",
+            session_id=session_id,
+            profile=profile,
+            principal_subject=principal,
+            source=metadata,
+        )
+    return HostInvocationAttestation(
+        schema_version="1",
+        surface="gateway",
+        request_id=str(uuid.uuid4()),
+        principal_subject=principal,
+        session_id=session_id,
+        profile=profile,
+        authentication_method="authenticated_upstream_relay",
+        authenticated=True,
+        issued_at=_issued_at(),
+        assurance="upstream_owner_binding",
+        source=metadata,
+    )
+
+
 def current_invocation_attestation() -> HostInvocationAttestation | None:
     """Read directly propagated provenance from the current execution context."""
     return _current.get()
+
+
+def current_operator_approval_callback() -> object | None:
+    """Return the host-snapshotted callback for this execution context.
+
+    Capturing the callback at ingress prevents plugin kwargs or a later
+    thread-local change from replacing the decision channel for an in-flight
+    task.
+    """
+    return _operator_approval_callback.get()
 
 
 @contextmanager
@@ -104,16 +168,28 @@ def invocation_attestation_scope(
     value: HostInvocationAttestation,
 ) -> Iterator[HostInvocationAttestation]:
     """Bind provenance to this execution context for direct propagation."""
+    try:
+        from tools.terminal_tool import _get_approval_callback
+
+        approval_callback = _get_approval_callback()
+    except Exception:
+        approval_callback = None
     token: Token[HostInvocationAttestation | None] = _current.set(value)
+    callback_token: Token[object | None] = _operator_approval_callback.set(
+        approval_callback
+    )
     try:
         yield value
     finally:
+        _operator_approval_callback.reset(callback_token)
         _current.reset(token)
 
 
 __all__ = [
     "HostInvocationAttestation",
     "current_invocation_attestation",
+    "current_operator_approval_callback",
+    "gateway_transport_attestation",
     "invocation_attestation_scope",
     "new_local_attestation",
     "unavailable_attestation",

@@ -3170,6 +3170,42 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
     return {"resolved": resolved, "choice": choice, "reason": entry.reason}
 
 
+def request_explicit_operator_decision(display_target: str, description: str) -> dict:
+    """Request one explicit host-UI decision without policy auto-approval.
+
+    This narrow host-capability path bypasses yolo, approval caches, smart
+    approval, cron policy, and the historical non-interactive fallback. It
+    never calls ``input()``: CLI/Desktop must install their prompt callback
+    before the host opens the task-local invocation scope, and every other
+    surface fails closed.
+    """
+    try:
+        from hermes_cli.invocation_attestation import current_operator_approval_callback
+
+        approval_callback = current_operator_approval_callback()
+    except Exception:
+        approval_callback = None
+
+    if approval_callback is not None:
+        try:
+            choice = approval_callback(
+                display_target, description, allow_permanent=False
+            )
+        except Exception as exc:
+            logger.warning("Explicit operator decision callback failed: %s", exc)
+            return {"approved": False, "reason": "operator decision UI failed"}
+        if choice in {"once", "session"}:
+            # The minted capability is still one-use. No approval cache is read
+            # or updated by this dedicated path.
+            return {"approved": True, "reason": ""}
+        return {"approved": False, "reason": "plugin operation was denied"}
+
+    return {
+        "approved": False,
+        "reason": "no explicit operator decision surface is available",
+    }
+
+
 def check_all_command_guards(command: str, env_type: str,
                              approval_callback=None,
                              has_host_access: bool = False) -> dict:

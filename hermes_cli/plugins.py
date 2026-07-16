@@ -88,11 +88,24 @@ _EVIDENCE_PLAN_ARGUMENT_KEYS = frozenset({
     "_hermes_evidence_replay_plan",
 })
 
+_APPROVAL_CALLBACK_ARGUMENT_KEYS = frozenset({
+    "approval_callback",
+    "plugin_approval_callback",
+    "host_approval_callback",
+    "operator_approval_callback",
+    "decision_service",
+    "plugin_decision_service",
+    "host_decision_service",
+    "_host_approval_callback",
+    "_hermes_approval_callback",
+})
+
 _HOST_ONLY_ARGUMENT_KEYS = (
     _ATTESTATION_ARGUMENT_KEYS
     | _EVIDENCE_REQUEST_ARGUMENT_KEYS
     | _EVIDENCE_PLAN_ARGUMENT_KEYS
     | _EVIDENCE_CAPABILITY_ARGUMENT_KEYS
+    | _APPROVAL_CALLBACK_ARGUMENT_KEYS
 )
 
 
@@ -2233,7 +2246,9 @@ def get_plugin_manager() -> PluginManager:
     """Return (and lazily create) the global PluginManager singleton."""
     global _plugin_manager
     if _plugin_manager is None:
-        _plugin_manager = PluginManager()
+        from hermes_cli.plugin_host import create_production_plugin_manager
+
+        _plugin_manager = create_production_plugin_manager()
     return _plugin_manager
 
 

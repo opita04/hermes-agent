@@ -129,7 +129,9 @@ def _render_relay_context(context: Any) -> Optional[str]:
     return f"[Recent channel messages]\n{body}"
 
 
-def _event_from_wire(raw: Dict[str, Any]) -> MessageEvent:
+def _event_from_wire(
+    raw: Dict[str, Any], *, delivered_via_authenticated_relay: bool = False
+) -> MessageEvent:
     """Rebuild a MessageEvent from the connector's normalized inbound payload.
 
     The connector emits SessionSource as the snake_case wire form (§3); map it
@@ -167,14 +169,11 @@ def _event_from_wire(raw: Dict[str, Any]) -> MessageEvent:
         # config/credential scope — the same field the /p/<profile>/ HTTP
         # prefix and per-credential polling adapters already set.
         profile=src.get("profile"),
-        # Authentic upstream-trust signal: this event arrived over the
-        # per-instance-authenticated relay WS, so the connector already resolved
-        # it to this instance's owner-bound author. ``platform`` is the
-        # UNDERLYING platform (e.g. discord), not ``relay`` — authz keys the
-        # upstream-trust decision off THIS flag, not off ``platform`` (which
-        # would miss because the relay adapter is registered under
-        # ``Platform.RELAY``). Stamped here, never read off the wire.
-        delivered_via_upstream_relay=True,
+        # Authentic upstream-trust signal: stamp only when the owning transport
+        # presented configured per-instance credentials. Development/test relay
+        # sockets can be unauthenticated and must not acquire this assurance.
+        # The value is passed out-of-band by _handle_frame, never read from raw.
+        delivered_via_upstream_relay=delivered_via_authenticated_relay,
     )
     try:
         msg_type = MessageType(raw.get("message_type", "text"))
@@ -714,7 +713,12 @@ class WebSocketRelayTransport:
                 self._descriptor_ready.set_result(descriptor)
         elif ftype == "inbound":
             if self._inbound is not None:
-                event = _event_from_wire(frame.get("event", {}))
+                event = _event_from_wire(
+                    frame.get("event", {}),
+                    delivered_via_authenticated_relay=bool(
+                        self._gateway_id and self._upgrade_secret
+                    ),
+                )
                 await self._inbound(event)
                 # Phase 5 §5.3: a buffered delivery (replayed on reconnect) carries
                 # a bufferId; ack it after the handler has durably taken it so the
