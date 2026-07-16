@@ -64,6 +64,16 @@ _ATTESTATION_ARGUMENT_KEYS = frozenset({
     "_hermes_invocation_attestation",
 })
 
+_EVIDENCE_CAPABILITY_ARGUMENT_KEYS = frozenset({
+    "evidence_replay_capability",
+    "plugin_evidence_replay_capability",
+    "host_evidence_replay_capability",
+    "_host_evidence_replay_capability",
+    "_hermes_evidence_replay_capability",
+})
+
+_HOST_ONLY_ARGUMENT_KEYS = _ATTESTATION_ARGUMENT_KEYS | _EVIDENCE_CAPABILITY_ARGUMENT_KEYS
+
 
 def _handler_accepts_attestation(handler: Callable) -> bool:
     """Whether a handler accepts host metadata without changing old signatures."""
@@ -449,6 +459,25 @@ class PluginContext:
             raise PermissionError("plugin approval proposal identity mismatch")
         return await broker.arequest(proposal, attestation)
 
+    def issue_evidence_replay_capability(self, approval: Any, policy: Any) -> Any:
+        """Exchange exact approval for a host-owned typed replay capability.
+
+        Provenance is read out-of-band. A plugin cannot provide provenance,
+        adapter callbacks, or capability authority through tool arguments.
+        """
+        from hermes_cli.plugin_evidence import PluginEvidenceReplayPolicy
+
+        broker = self._manager._plugin_evidence_replay_broker
+        attestation = self.invocation_attestation
+        if broker is None:
+            raise PermissionError("no trusted plugin evidence replay broker is available")
+        if attestation is None:
+            raise PermissionError("evidence replay requires host invocation provenance")
+        if not isinstance(policy, PluginEvidenceReplayPolicy):
+            raise PermissionError("typed plugin evidence replay policy is required")
+        plugin_id = self.manifest.key or self.manifest.name
+        return broker.issue(approval, policy, attestation, plugin_id=plugin_id)
+
     # -- tool registration --------------------------------------------------
 
     def register_tool(
@@ -498,11 +527,11 @@ class PluginContext:
 
             clean_args = {
                 key: value for key, value in (args or {}).items()
-                if key not in _ATTESTATION_ARGUMENT_KEYS
+                if key not in _HOST_ONLY_ARGUMENT_KEYS
             }
             clean_kwargs = {
                 key: value for key, value in kwargs.items()
-                if key not in _ATTESTATION_ARGUMENT_KEYS
+                if key not in _HOST_ONLY_ARGUMENT_KEYS
             }
             attestation = current_invocation_attestation()
             if _handler_accepts_attestation(original_handler):
@@ -662,7 +691,7 @@ class PluginContext:
 
                 clean_kwargs = {
                     key: value for key, value in kwargs.items()
-                    if key not in _ATTESTATION_ARGUMENT_KEYS
+                    if key not in _HOST_ONLY_ARGUMENT_KEYS
                 }
                 clean_kwargs["invocation_attestation"] = current_invocation_attestation()
                 return handler(raw_args, *args, **clean_kwargs)
@@ -1343,7 +1372,12 @@ class PluginContext:
 class PluginManager:
     """Central manager that discovers, loads, and invokes plugins."""
 
-    def __init__(self, *, plugin_approval_broker: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        plugin_approval_broker: Any = None,
+        plugin_evidence_replay_broker: Any = None,
+    ) -> None:
         self._plugins: Dict[str, LoadedPlugin] = {}
         self._hooks: Dict[str, List[Callable]] = {}
         self._middleware: Dict[str, List[Callable]] = {}
@@ -1356,6 +1390,9 @@ class PluginManager:
         self._cli_ref = None  # Set by CLI after plugin discovery
         # Explicit trusted host/UI seam. Plugin proposals never mint approval.
         self._plugin_approval_broker = plugin_approval_broker
+        # Host-owned typed adapters and capability minting seam. Plugins can
+        # consume this through PluginContext but cannot register callbacks.
+        self._plugin_evidence_replay_broker = plugin_evidence_replay_broker
         # Plugin skill registry: qualified name → metadata dict.
         self._plugin_skills: Dict[str, Dict[str, Any]] = {}
         # Plugin-registered auxiliary tasks: key → {key, display_name,
