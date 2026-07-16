@@ -12,7 +12,7 @@ import asyncio
 import base64
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -1077,3 +1077,185 @@ class TestFailClosedRouteLock:
         )
         assert calls[0]["route_policy"] is self.POLICY
         assert result.audit["route_plan"]["fallback"] is False
+
+
+class TestProductionStrictRouteWiring:
+    POLICY = PluginLlmRoutePolicy(provider="openai", model="gpt-5.4")
+
+    @staticmethod
+    def _transport_capability():
+        return SimpleNamespace(
+            provider="openai",
+            model="gpt-5.4",
+            runtime="openai_chat_completions",
+            https_origins=("https://api.openai.com",),
+            supports_provider_retrieval=False,
+            max_transport_attempts=1,
+        )
+
+    def test_production_probe_and_call_reuse_one_opaque_capability(self):
+        transport_capability = self._transport_capability()
+        strict_response = _fake_response("strict ok")
+        strict_response.model = "gpt-5.4"
+        llm = PluginLlm(
+            plugin_id="trusted-plugin",
+            policy_loader=lambda _plugin_id: _trusted_policy(),
+        )
+
+        with (
+            patch(
+                "agent.auxiliary_client.preflight_strict_auxiliary_transport",
+                return_value=transport_capability,
+            ) as preflight,
+            patch(
+                "agent.auxiliary_client.call_strict_auxiliary",
+                return_value=strict_response,
+            ) as strict_call,
+            patch("agent.auxiliary_client.call_llm") as ordinary_call,
+        ):
+            result = llm.complete(
+                [{"role": "user", "content": "secret"}],
+                temperature=0.25,
+                max_tokens=123,
+                timeout=4.5,
+                route_policy=self.POLICY,
+            )
+
+        preflight.assert_called_once_with("openai", "gpt-5.4")
+        strict_call.assert_called_once()
+        kwargs = strict_call.call_args.kwargs
+        assert kwargs["capability"] is transport_capability
+        assert kwargs["expected_origin"] == "https://api.openai.com"
+        assert kwargs["provider"] == "openai"
+        assert kwargs["model"] == "gpt-5.4"
+        assert kwargs["temperature"] == 0.25
+        assert kwargs["max_tokens"] == 123
+        assert kwargs["timeout"] == 4.5
+        ordinary_call.assert_not_called()
+        assert result.text == "strict ok"
+        assert result.audit["route_plan"]["possible_recipients"] == [
+            "https://api.openai.com"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_async_production_route_uses_one_sync_strict_dispatch(self):
+        transport_capability = self._transport_capability()
+        strict_response = _fake_response("async strict ok")
+        strict_response.model = "gpt-5.4"
+        llm = PluginLlm(
+            plugin_id="trusted-plugin",
+            policy_loader=lambda _plugin_id: _trusted_policy(),
+        )
+
+        with (
+            patch(
+                "agent.auxiliary_client.preflight_strict_auxiliary_transport",
+                return_value=transport_capability,
+            ),
+            patch(
+                "agent.auxiliary_client.call_strict_auxiliary",
+                return_value=strict_response,
+            ) as strict_call,
+            patch("agent.auxiliary_client.call_llm") as ordinary_call,
+            patch("agent.auxiliary_client.async_call_llm") as ordinary_async_call,
+        ):
+            result = await llm.acomplete(
+                [{"role": "user", "content": "secret"}],
+                timeout=3,
+                route_policy=self.POLICY,
+            )
+
+        strict_call.assert_called_once()
+        assert strict_call.call_args.kwargs["capability"] is transport_capability
+        ordinary_call.assert_not_called()
+        ordinary_async_call.assert_not_called()
+        assert result.text == "async strict ok"
+
+    def test_structured_route_translates_openai_response_hint_exactly(self):
+        transport_capability = self._transport_capability()
+        strict_response = _fake_response('{"answer": "ok"}')
+        strict_response.model = "gpt-5.4"
+        llm = PluginLlm(
+            plugin_id="trusted-plugin",
+            policy_loader=lambda _plugin_id: _trusted_policy(),
+        )
+
+        with (
+            patch(
+                "agent.auxiliary_client.preflight_strict_auxiliary_transport",
+                return_value=transport_capability,
+            ),
+            patch(
+                "agent.auxiliary_client.call_strict_auxiliary",
+                return_value=strict_response,
+            ) as strict_call,
+        ):
+            result = llm.complete_structured(
+                instructions="Answer the input.",
+                input=[PluginLlmTextInput("hello")],
+                json_mode=True,
+                route_policy=self.POLICY,
+            )
+
+        assert strict_call.call_args.kwargs["extra_body"] == {
+            "response_format": {"type": "json_object"}
+        }
+        assert result.parsed == {"answer": "ok"}
+
+    def test_codex_responses_text_is_returned_without_adapter_or_reroute(self):
+        transport_capability = SimpleNamespace(
+            provider="openai-codex",
+            model="gpt-5.4",
+            runtime="openai_codex_responses",
+            https_origins=("https://chatgpt.com",),
+            supports_provider_retrieval=False,
+            max_transport_attempts=1,
+        )
+        strict_response = SimpleNamespace(model="gpt-5.4", output_text="codex ok")
+        llm = PluginLlm(
+            plugin_id="trusted-plugin",
+            policy_loader=lambda _plugin_id: _trusted_policy(),
+        )
+        policy = PluginLlmRoutePolicy(provider="openai-codex", model="gpt-5.4")
+
+        with (
+            patch(
+                "agent.auxiliary_client.preflight_strict_auxiliary_transport",
+                return_value=transport_capability,
+            ),
+            patch(
+                "agent.auxiliary_client.call_strict_auxiliary",
+                return_value=strict_response,
+            ) as strict_call,
+            patch("agent.auxiliary_client.call_llm") as ordinary_call,
+        ):
+            result = llm.complete(
+                [{"role": "user", "content": "hello"}], route_policy=policy
+            )
+
+        assert strict_call.call_args.kwargs["expected_origin"] == "https://chatgpt.com"
+        ordinary_call.assert_not_called()
+        assert result.text == "codex ok"
+
+    def test_profile_override_is_rejected_before_strict_dispatch(self):
+        transport_capability = self._transport_capability()
+        llm = PluginLlm(
+            plugin_id="trusted-plugin",
+            policy_loader=lambda _plugin_id: _trusted_policy(),
+        )
+
+        with (
+            patch(
+                "agent.auxiliary_client.preflight_strict_auxiliary_transport",
+                return_value=transport_capability,
+            ),
+            patch("agent.auxiliary_client.call_strict_auxiliary") as strict_call,
+            pytest.raises(RuntimeError, match="profile overrides are forbidden"),
+        ):
+            llm.complete(
+                [{"role": "user", "content": "hello"}],
+                profile="alternate",
+                route_policy=self.POLICY,
+            )
+
+        strict_call.assert_not_called()

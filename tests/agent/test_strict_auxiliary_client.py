@@ -291,3 +291,141 @@ class TestStrictAuxiliaryCall:
             response = call_llm(messages=[{"role": "user", "content": "hi"}])
         assert response.model == "ordinary"
         assert ordinary.chat.completions.create.call_count == 1
+
+
+class TestStrictAuxiliaryRequestBounds:
+    def _openai_capability(self, monkeypatch, client):
+        monkeypatch.setenv("OPENAI_API_KEY", "secret")
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        with patch("agent.auxiliary_client._create_openai_client", return_value=client):
+            return preflight_strict_auxiliary_transport("openai", "gpt-5.4")
+
+    def test_openai_parameters_and_response_format_are_propagated(self, monkeypatch):
+        client = _client("https://api.openai.com/v1", response=_chat_response())
+        capability = self._openai_capability(monkeypatch, client)
+        response_format = {"type": "json_object"}
+
+        call_strict_auxiliary(
+            capability=capability,
+            expected_origin="https://api.openai.com",
+            provider="openai",
+            model="gpt-5.4",
+            messages=[{"role": "user", "content": "hi"}],
+            timeout=2.5,
+            max_tokens=111,
+            temperature=0.2,
+            extra_body={"response_format": response_format},
+        )
+
+        assert client.chat.completions.create.call_args.kwargs == {
+            "model": "gpt-5.4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "timeout": 2.5,
+            "max_tokens": 111,
+            "temperature": 0.2,
+            "response_format": response_format,
+        }
+
+    def test_openai_text_parts_are_translated_without_enabling_vision(self, monkeypatch):
+        client = _client("https://api.openai.com/v1", response=_chat_response())
+        capability = self._openai_capability(monkeypatch, client)
+
+        call_strict_auxiliary(
+            capability=capability,
+            expected_origin="https://api.openai.com",
+            provider="openai",
+            model="gpt-5.4",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Return JSON."},
+                        {"type": "text", "text": "Input text."},
+                    ],
+                }
+            ],
+        )
+
+        assert client.chat.completions.create.call_args.kwargs["messages"] == [
+            {"role": "user", "content": "Return JSON.\n\nInput text."}
+        ]
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"max_tokens": True},
+            {"max_tokens": 0},
+            {"max_tokens": 1.5},
+            {"temperature": True},
+            {"temperature": float("nan")},
+            {"temperature": float("inf")},
+            {"temperature": -0.1},
+            {"temperature": 2.1},
+            {"timeout": True},
+            {"timeout": float("inf")},
+        ],
+    )
+    def test_invalid_parameters_are_zero_dispatch(self, monkeypatch, kwargs):
+        client = _client("https://api.openai.com/v1")
+        capability = self._openai_capability(monkeypatch, client)
+
+        with pytest.raises(StrictAuxiliaryTransportError):
+            call_strict_auxiliary(
+                capability=capability,
+                expected_origin="https://api.openai.com",
+                provider="openai",
+                model="gpt-5.4",
+                messages=[{"role": "user", "content": "hi"}],
+                **kwargs,
+            )
+        client.chat.completions.create.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "extra_body",
+        [
+            {"ignored": True},
+            {"response_format": {"type": "json_object"}, "ignored": True},
+            "not-a-dict",
+        ],
+    )
+    def test_unsupported_openai_extra_body_is_zero_dispatch(self, monkeypatch, extra_body):
+        client = _client("https://api.openai.com/v1")
+        capability = self._openai_capability(monkeypatch, client)
+
+        with pytest.raises(StrictAuxiliaryTransportError, match="extra_body"):
+            call_strict_auxiliary(
+                capability=capability,
+                expected_origin="https://api.openai.com",
+                provider="openai",
+                model="gpt-5.4",
+                messages=[{"role": "user", "content": "hi"}],
+                extra_body=extra_body,
+            )
+        client.chat.completions.create.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"max_tokens": 100},
+            {"temperature": 0.2},
+            {"extra_body": {"response_format": {"type": "json_object"}}},
+        ],
+    )
+    def test_codex_unsupported_bounded_request_is_zero_dispatch(self, kwargs):
+        client = _client("https://chatgpt.com/backend-api/codex")
+        with (
+            patch("agent.auxiliary_client._strict_codex_credential", return_value="oauth-secret"),
+            patch("agent.auxiliary_client._create_openai_client", return_value=client),
+        ):
+            capability = preflight_strict_auxiliary_transport("openai-codex", "gpt-5.4")
+
+        with pytest.raises(StrictAuxiliaryTransportError):
+            call_strict_auxiliary(
+                capability=capability,
+                expected_origin="https://chatgpt.com",
+                provider="openai-codex",
+                model="gpt-5.4",
+                messages=[{"role": "user", "content": "hi"}],
+                **kwargs,
+            )
+        client.responses.create.assert_not_called()

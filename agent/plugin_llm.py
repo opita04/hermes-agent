@@ -174,6 +174,7 @@ class PluginLlmRouteCapability:
     runtime: str
     possible_recipients: tuple[str, ...] = ()
     reason: str = ""
+    _transport_capability: Any = field(default=None, repr=False, compare=False)
 
 
 class PluginLlmRouteUnsupportedError(RuntimeError):
@@ -543,7 +544,10 @@ def _extract_usage(response: Any) -> PluginLlmUsage:
 
 
 def _extract_text(response: Any) -> str:
-    """Pull the assistant text out of an OpenAI-shaped response object."""
+    """Pull assistant text from OpenAI Chat Completions or Responses output."""
+    output_text = getattr(response, "output_text", None)
+    if isinstance(output_text, str):
+        return output_text
     try:
         msg = response.choices[0].message
         content = getattr(msg, "content", None)
@@ -650,13 +654,38 @@ class PluginLlm:
         """Probe strict-route support without accepting a request payload."""
         if self._route_probe is not None:
             return self._route_probe(policy)
+        from agent.auxiliary_client import (
+            StrictAuxiliaryTransportError,
+            preflight_strict_auxiliary_transport,
+        )
+
+        try:
+            transport_capability = preflight_strict_auxiliary_transport(
+                policy.provider, policy.model
+            )
+        except StrictAuxiliaryTransportError as exc:
+            return PluginLlmRouteCapability(
+                supported=False,
+                runtime="agent.auxiliary_client",
+                reason=str(exc),
+            )
+        origins = tuple(transport_capability.https_origins)
+        if (
+            len(origins) != 1
+            or transport_capability.supports_provider_retrieval
+            or transport_capability.max_transport_attempts != 1
+        ):
+            return PluginLlmRouteCapability(
+                supported=False,
+                runtime=transport_capability.runtime,
+                possible_recipients=origins,
+                reason="strict auxiliary transport did not prove one exact recipient",
+            )
         return PluginLlmRouteCapability(
-            supported=False,
-            runtime="agent.auxiliary_client",
-            reason=(
-                "the auxiliary runtime cannot lock every fallback/vision route "
-                "or prove provider-side retrieval is disabled"
-            ),
+            supported=True,
+            runtime=transport_capability.runtime,
+            possible_recipients=origins,
+            _transport_capability=transport_capability,
         )
 
     def _prepare_route(
@@ -746,6 +775,7 @@ class PluginLlm:
             max_tokens=max_tokens,
             timeout=timeout,
             route_policy=route_policy,
+            route_capability=route_capability,
         )
         text = _extract_text(response)
         usage = _extract_usage(response)
@@ -838,6 +868,7 @@ class PluginLlm:
             timeout=timeout,
             extra_body=extra_body,
             route_policy=route_policy,
+            route_capability=route_capability,
         )
         text = _extract_text(response)
         usage = _extract_usage(response)
@@ -905,6 +936,7 @@ class PluginLlm:
             max_tokens=max_tokens,
             timeout=timeout,
             route_policy=route_policy,
+            route_capability=route_capability,
         )
         text = _extract_text(response)
         usage = _extract_usage(response)
@@ -977,6 +1009,7 @@ class PluginLlm:
             timeout=timeout,
             extra_body=extra_body,
             route_policy=route_policy,
+            route_capability=route_capability,
         )
         text = _extract_text(response)
         usage = _extract_usage(response)
@@ -1036,6 +1069,7 @@ class PluginLlm:
         timeout: Optional[float],
         extra_body: Optional[Dict[str, Any]] = None,
         route_policy: Optional[PluginLlmRoutePolicy] = None,
+        route_capability: Optional[PluginLlmRouteCapability] = None,
     ) -> tuple[str, str, Any]:
         """Invoke the host's ``call_llm``. Lazy-imports
         ``agent.auxiliary_client`` to avoid circular deps at plugin
@@ -1054,6 +1088,36 @@ class PluginLlm:
             if route_policy is not None:
                 caller_kwargs["route_policy"] = route_policy
             return self._sync_caller(**caller_kwargs)
+        if route_policy is not None:
+            from agent.auxiliary_client import (
+                StrictAuxiliaryTransportError,
+                call_strict_auxiliary,
+            )
+
+            if profile_override:
+                raise StrictAuxiliaryTransportError(
+                    "auth profile overrides are forbidden on strict plugin LLM routes"
+                )
+            if (
+                route_capability is None
+                or route_capability._transport_capability is None
+                or len(route_capability.possible_recipients) != 1
+            ):
+                raise PluginLlmRouteUnsupportedError(
+                    "Exact plugin LLM route lock has no production transport capability"
+                )
+            response = call_strict_auxiliary(
+                capability=route_capability._transport_capability,
+                expected_origin=route_capability.possible_recipients[0],
+                provider=provider_override or "",
+                model=model_override or "",
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+                extra_body=extra_body,
+            )
+            return provider_override or "", model_override or "", response
         from agent.auxiliary_client import call_llm
         merged_extra = dict(extra_body or {})
         if profile_override:
@@ -1087,6 +1151,7 @@ class PluginLlm:
         timeout: Optional[float],
         extra_body: Optional[Dict[str, Any]] = None,
         route_policy: Optional[PluginLlmRoutePolicy] = None,
+        route_capability: Optional[PluginLlmRouteCapability] = None,
     ) -> tuple[str, str, Any]:
         if self._async_caller is not None:
             caller_kwargs: Dict[str, Any] = dict(
@@ -1102,6 +1167,39 @@ class PluginLlm:
             if route_policy is not None:
                 caller_kwargs["route_policy"] = route_policy
             return await self._async_caller(**caller_kwargs)
+        if route_policy is not None:
+            import asyncio
+
+            from agent.auxiliary_client import (
+                StrictAuxiliaryTransportError,
+                call_strict_auxiliary,
+            )
+
+            if profile_override:
+                raise StrictAuxiliaryTransportError(
+                    "auth profile overrides are forbidden on strict plugin LLM routes"
+                )
+            if (
+                route_capability is None
+                or route_capability._transport_capability is None
+                or len(route_capability.possible_recipients) != 1
+            ):
+                raise PluginLlmRouteUnsupportedError(
+                    "Exact plugin LLM route lock has no production transport capability"
+                )
+            response = await asyncio.to_thread(
+                call_strict_auxiliary,
+                capability=route_capability._transport_capability,
+                expected_origin=route_capability.possible_recipients[0],
+                provider=provider_override or "",
+                model=model_override or "",
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+                extra_body=extra_body,
+            )
+            return provider_override or "", model_override or "", response
         from agent.auxiliary_client import async_call_llm
         merged_extra = dict(extra_body or {})
         if profile_override:

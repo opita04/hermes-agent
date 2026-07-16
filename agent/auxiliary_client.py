@@ -46,6 +46,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -927,8 +928,28 @@ def _strict_text_messages(messages: Any) -> List[Dict[str, str]]:
             raise StrictAuxiliaryTransportError("strict auxiliary messages must be text-only without tools")
         role = message.get("role")
         content = message.get("content")
-        if role not in {"system", "developer", "user", "assistant"} or not isinstance(content, str):
-            raise StrictAuxiliaryTransportError("strict auxiliary messages must be text-only without tools")
+        if role not in {"system", "developer", "user", "assistant"}:
+            raise StrictAuxiliaryTransportError(
+                "strict auxiliary messages must be text-only without tools"
+            )
+        if isinstance(content, list) and content:
+            text_parts: List[str] = []
+            for part in content:
+                if (
+                    not isinstance(part, dict)
+                    or set(part) != {"type", "text"}
+                    or part.get("type") != "text"
+                    or not isinstance(part.get("text"), str)
+                ):
+                    raise StrictAuxiliaryTransportError(
+                        "strict auxiliary messages must be text-only without tools"
+                    )
+                text_parts.append(part["text"])
+            content = "\n\n".join(text_parts)
+        if not isinstance(content, str):
+            raise StrictAuxiliaryTransportError(
+                "strict auxiliary messages must be text-only without tools"
+            )
         clean.append({"role": role, "content": content})
     return clean
 
@@ -941,6 +962,9 @@ def call_strict_auxiliary(
     model: str,
     messages: list,
     timeout: Optional[float] = None,
+    max_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    extra_body: Optional[Dict[str, Any]] = None,
     tools: Optional[list] = None,
     provider_retrieval: bool = False,
 ) -> Any:
@@ -975,13 +999,59 @@ def call_strict_auxiliary(
 
     request: Dict[str, Any] = {"model": capability.model}
     if timeout is not None:
-        if not isinstance(timeout, (int, float)) or timeout <= 0:
-            raise StrictAuxiliaryTransportError("strict auxiliary timeout must be positive")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise StrictAuxiliaryTransportError(
+                "strict auxiliary timeout must be a finite positive number"
+            )
         request["timeout"] = timeout
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool)
+        or not isinstance(max_tokens, int)
+        or max_tokens <= 0
+    ):
+        raise StrictAuxiliaryTransportError(
+            "strict auxiliary max_tokens must be a positive integer"
+        )
+    if temperature is not None and (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not math.isfinite(temperature)
+        or not 0 <= temperature <= 2
+    ):
+        raise StrictAuxiliaryTransportError(
+            "strict auxiliary temperature must be a finite number from 0 to 2"
+        )
     if capability.runtime == "openai_chat_completions":
+        if max_tokens is not None:
+            request["max_tokens"] = max_tokens
+        if temperature is not None:
+            request["temperature"] = temperature
+        if extra_body is not None:
+            if not isinstance(extra_body, dict) or set(extra_body) != {"response_format"}:
+                raise StrictAuxiliaryTransportError(
+                    "strict OpenAI extra_body supports only response_format"
+                )
+            response_format = extra_body["response_format"]
+            if (
+                not isinstance(response_format, dict)
+                or response_format.get("type") not in {"json_object", "json_schema"}
+            ):
+                raise StrictAuxiliaryTransportError(
+                    "strict OpenAI extra_body response_format is unsupported"
+                )
+            request["response_format"] = response_format
         request["messages"] = clean_messages
         response = capability._client.chat.completions.create(**request)
     elif capability.runtime == "openai_codex_responses":
+        if max_tokens is not None or temperature is not None or extra_body is not None:
+            raise StrictAuxiliaryTransportError(
+                "strict OpenAI-Codex does not support max_tokens, temperature, or extra_body"
+            )
         instructions = "You are a helpful assistant."
         codex_input: List[Dict[str, str]] = []
         for message in clean_messages:
