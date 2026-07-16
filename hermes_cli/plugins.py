@@ -34,6 +34,7 @@ so plugin-defined tools appear alongside the built-in tools.
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib.metadata
 import importlib.util
 import inspect
@@ -50,6 +51,26 @@ from hermes_constants import get_hermes_home
 from utils import env_var_enabled, fast_safe_load
 from hermes_cli.config import cfg_get
 from hermes_cli.middleware import OBSERVER_SCHEMA_VERSION, VALID_MIDDLEWARE
+
+
+_ATTESTATION_ARGUMENT_KEYS = frozenset({
+    "invocation_attestation",
+    "host_invocation_attestation",
+    "_hermes_invocation_attestation",
+})
+
+
+def _handler_accepts_attestation(handler: Callable) -> bool:
+    """Whether a handler accepts host metadata without changing old signatures."""
+    try:
+        parameters = inspect.signature(handler).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        or parameter.name == "invocation_attestation"
+        for parameter in parameters
+    )
 
 
 def get_bundled_plugins_dir() -> Path:
@@ -386,6 +407,13 @@ class PluginContext:
         except Exception:
             return "default"
 
+    @property
+    def invocation_attestation(self) -> Any:
+        """Current host-owned invocation provenance, or ``None`` outside ingress."""
+        from hermes_cli.invocation_attestation import current_invocation_attestation
+
+        return current_invocation_attestation()
+
     # -- tool registration --------------------------------------------------
 
     def register_tool(
@@ -427,11 +455,28 @@ class PluginContext:
 
         from tools.registry import registry
 
+        original_handler = handler
+
+        @functools.wraps(original_handler)
+        def attested_handler(args: dict, **kwargs: Any) -> Any:
+            from hermes_cli.invocation_attestation import current_invocation_attestation
+
+            clean_args = {
+                key: value for key, value in (args or {}).items()
+                if key not in _ATTESTATION_ARGUMENT_KEYS
+            }
+            attestation = current_invocation_attestation(
+                task_id=str(kwargs.get("task_id") or "") or None
+            )
+            if _handler_accepts_attestation(original_handler):
+                kwargs["invocation_attestation"] = attestation
+            return original_handler(clean_args, **kwargs)
+
         registry.register(
             name=name,
             toolset=toolset,
             schema=schema,
-            handler=handler,
+            handler=attested_handler,
             check_fn=check_fn,
             requires_env=requires_env,
             is_async=is_async,
@@ -572,8 +617,17 @@ class PluginContext:
         except Exception:
             pass  # If commands module isn't available, skip the check
 
+        command_handler = handler
+        if _handler_accepts_attestation(handler):
+            @functools.wraps(handler)
+            def command_handler(raw_args: str, *args: Any, **kwargs: Any) -> Any:
+                from hermes_cli.invocation_attestation import current_invocation_attestation
+
+                kwargs["invocation_attestation"] = current_invocation_attestation()
+                return handler(raw_args, *args, **kwargs)
+
         self._manager._plugin_commands[clean] = {
-            "handler": handler,
+            "handler": command_handler,
             "description": description or "Plugin command",
             "plugin": self.manifest.name,
             "args_hint": (args_hint or "").strip(),

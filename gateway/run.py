@@ -10460,9 +10460,33 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 plugin_handler = get_plugin_command_handler(command.replace("_", "-"))
                 if plugin_handler:
                     user_args = event.get_command_args().strip()
-                    result = plugin_handler(user_args)
-                    if asyncio.iscoroutine(result):
-                        result = await result
+                    from hermes_cli.invocation_attestation import (
+                        invocation_attestation_scope,
+                        unavailable_attestation,
+                    )
+                    from hermes_cli.profiles import get_active_profile_name
+
+                    _platform = source.platform.value if source.platform else "gateway"
+                    _principal = (
+                        f"{_platform}:account:{source.user_id}"
+                        if source.user_id else ""
+                    )
+                    _attestation = unavailable_attestation(
+                        surface="gateway",
+                        session_id=_quick_key or "",
+                        profile=getattr(source, "profile", None)
+                        or get_active_profile_name() or "default",
+                        principal_subject=_principal,
+                        source={
+                            "platform": _platform,
+                            "account_id": str(source.user_id or ""),
+                            "chat_id": str(source.chat_id or ""),
+                        },
+                    )
+                    with invocation_attestation_scope(_attestation):
+                        result = plugin_handler(user_args)
+                        if asyncio.iscoroutine(result):
+                            result = await result
                     return str(result) if result else None
             except Exception as e:
                 logger.warning("Plugin command dispatch failed: %s", e)
@@ -19715,7 +19739,33 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _conversation_kwargs["moa_config"] = moa_config
                 if _persist_user_timestamp_override is not None:
                     _conversation_kwargs["persist_user_timestamp"] = _persist_user_timestamp_override
-                result = agent.run_conversation(_api_run_message, **_conversation_kwargs)
+                from hermes_cli.invocation_attestation import (
+                    invocation_attestation_scope,
+                    unavailable_attestation,
+                )
+                from hermes_cli.profiles import get_active_profile_name
+
+                _platform = source.platform.value if source.platform else "gateway"
+                _principal = (
+                    f"{_platform}:account:{source.user_id}"
+                    if source.user_id else ""
+                )
+                _turn_attestation = unavailable_attestation(
+                    surface="gateway",
+                    session_id=session_id or "",
+                    profile=getattr(source, "profile", None)
+                    or get_active_profile_name() or "default",
+                    principal_subject=_principal,
+                    source={
+                        "platform": _platform,
+                        "account_id": str(source.user_id or ""),
+                        "chat_id": str(source.chat_id or ""),
+                    },
+                )
+                with invocation_attestation_scope(_turn_attestation):
+                    result = agent.run_conversation(
+                        _api_run_message, **_conversation_kwargs
+                    )
             finally:
                 unregister_gateway_notify(_approval_session_key)
                 # Cancel any pending clarify entries so blocked agent

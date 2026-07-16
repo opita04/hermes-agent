@@ -9013,9 +9013,21 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 if plugin_handler:
                     user_args = cmd_original[len(base_cmd):].strip()
                     try:
-                        result = resolve_plugin_command_result(
-                            plugin_handler(user_args)
+                        from hermes_cli.invocation_attestation import (
+                            invocation_attestation_scope,
+                            new_local_attestation,
                         )
+                        from hermes_cli.profiles import get_active_profile_name
+
+                        _attestation = new_local_attestation(
+                            surface="cli",
+                            session_id=self.session_id or "",
+                            profile=get_active_profile_name() or "default",
+                        )
+                        with invocation_attestation_scope(_attestation):
+                            result = resolve_plugin_command_result(
+                                plugin_handler(user_args)
+                            )
                         if result:
                             _cprint(str(result))
                     except Exception as e:
@@ -12528,14 +12540,26 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                     message if (_voice_prefix or agent_message != message) else None
                 )
                 try:
-                    result = self.agent.run_conversation(
-                        user_message=agent_message,
-                        conversation_history=self.conversation_history[:-1],  # Exclude the message we just added
-                        stream_callback=stream_callback,
-                        task_id=self.session_id,
-                        persist_user_message=_persist_clean_user_message,
-                        moa_config=_moa_cfg,
+                    from hermes_cli.invocation_attestation import (
+                        invocation_attestation_scope,
+                        new_local_attestation,
                     )
+                    from hermes_cli.profiles import get_active_profile_name
+
+                    _turn_attestation = new_local_attestation(
+                        surface="cli",
+                        session_id=self.session_id or "",
+                        profile=get_active_profile_name() or "default",
+                    )
+                    with invocation_attestation_scope(_turn_attestation):
+                        result = self.agent.run_conversation(
+                            user_message=agent_message,
+                            conversation_history=self.conversation_history[:-1],  # Exclude the message we just added
+                            stream_callback=stream_callback,
+                            task_id=self.session_id,
+                            persist_user_message=_persist_clean_user_message,
+                            moa_config=_moa_cfg,
+                        )
                     if getattr(self, "_pending_moa_disable_after_turn", False):
                         _restore = getattr(self, "_pending_moa_restore_model", None) or {}
                         for _key, _value in _restore.items():

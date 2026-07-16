@@ -20,6 +20,9 @@ from agent.plugin_llm import (
     PluginLlm,
     PluginLlmCompleteResult,
     PluginLlmImageInput,
+    PluginLlmRouteCapability,
+    PluginLlmRoutePolicy,
+    PluginLlmRouteUnsupportedError,
     PluginLlmStructuredResult,
     PluginLlmTextInput,
     PluginLlmTrustError,
@@ -988,3 +991,89 @@ class TestHookMode:
         ctx.register_hook("post_tool_call", hook)
         manager.invoke_hook("post_tool_call", tool_name="x", args={}, result="y")
         assert called == ["ok"]
+
+
+class TestFailClosedRouteLock:
+    POLICY = PluginLlmRoutePolicy(
+        provider="anthropic",
+        model="claude-3-5-haiku",
+        allow_fallback=False,
+        allow_vision_reroute=False,
+        allow_provider_retrieval=False,
+    )
+
+    def test_unsupported_probe_blocks_before_payload_dispatch(self):
+        calls = []
+        llm = make_plugin_llm_for_test(
+            plugin_id="trusted-plugin",
+            policy=_trusted_policy(),
+            sync_caller=lambda **kwargs: calls.append(kwargs),
+        )
+        capability = llm.probe_route(self.POLICY)
+        assert capability.supported is False
+        assert capability.runtime == "agent.auxiliary_client"
+        with pytest.raises(PluginLlmRouteUnsupportedError, match="before payload dispatch"):
+            llm.complete([{"role": "user", "content": "secret"}], route_policy=self.POLICY)
+        assert calls == []
+
+    def test_exact_route_allow_returns_recipient_audit_and_disables_fallback(self):
+        calls = []
+
+        def caller(**kwargs):
+            calls.append(kwargs)
+            return "anthropic", "claude-3-5-haiku", _fake_response("ok")
+
+        capability = PluginLlmRouteCapability(
+            supported=True,
+            runtime="test-exact-runtime",
+            possible_recipients=("api.anthropic.com",),
+            reason="",
+        )
+        llm = make_plugin_llm_for_test(
+            plugin_id="trusted-plugin",
+            policy=_trusted_policy(),
+            sync_caller=caller,
+            route_probe=lambda policy: capability,
+        )
+        result = llm.complete(
+            [{"role": "user", "content": "secret"}], route_policy=self.POLICY
+        )
+        assert calls[0]["route_policy"] is self.POLICY
+        assert calls[0]["provider_override"] == "anthropic"
+        assert calls[0]["model_override"] == "claude-3-5-haiku"
+        assert result.audit["route_plan"] == {
+            "locked": True,
+            "runtime": "test-exact-runtime",
+            "possible_recipients": ["api.anthropic.com"],
+            "provider": "anthropic",
+            "model": "claude-3-5-haiku",
+            "fallback": False,
+            "vision_reroute": False,
+            "provider_retrieval": False,
+        }
+
+    @pytest.mark.asyncio
+    async def test_async_route_lock_has_same_preflight_and_dispatch_contract(self):
+        calls = []
+
+        async def caller(**kwargs):
+            calls.append(kwargs)
+            return "anthropic", "claude-3-5-haiku", _fake_response("ok")
+
+        capability = PluginLlmRouteCapability(
+            supported=True,
+            runtime="async-test-runtime",
+            possible_recipients=("api.anthropic.com",),
+            reason="",
+        )
+        llm = make_plugin_llm_for_test(
+            plugin_id="trusted-plugin",
+            policy=_trusted_policy(),
+            async_caller=caller,
+            route_probe=lambda policy: capability,
+        )
+        result = await llm.acomplete(
+            [{"role": "user", "content": "secret"}], route_policy=self.POLICY
+        )
+        assert calls[0]["route_policy"] is self.POLICY
+        assert result.audit["route_plan"]["fallback"] is False

@@ -155,6 +155,31 @@ class PluginLlmStructuredResult:
     audit: Dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class PluginLlmRoutePolicy:
+    """Opt-in fail-closed request for one exact recipient route."""
+
+    provider: str
+    model: str
+    allow_fallback: bool = False
+    allow_vision_reroute: bool = False
+    allow_provider_retrieval: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PluginLlmRouteCapability:
+    """Pre-dispatch proof returned by a provider runtime capability probe."""
+
+    supported: bool
+    runtime: str
+    possible_recipients: tuple[str, ...] = ()
+    reason: str = ""
+
+
+class PluginLlmRouteUnsupportedError(RuntimeError):
+    """Raised before payload dispatch when exact routing cannot be guaranteed."""
+
+
 # ---------------------------------------------------------------------------
 # Trust gate
 # ---------------------------------------------------------------------------
@@ -611,11 +636,70 @@ class PluginLlm:
         policy_loader: Optional[Callable[[str], _TrustPolicy]] = None,
         sync_caller: Optional[Callable[..., Any]] = None,
         async_caller: Optional[Callable[..., Awaitable[Any]]] = None,
+        route_probe: Optional[
+            Callable[[PluginLlmRoutePolicy], PluginLlmRouteCapability]
+        ] = None,
     ) -> None:
         self._plugin_id = plugin_id
         self._policy_loader = policy_loader or _resolve_trust_policy
         self._sync_caller = sync_caller
         self._async_caller = async_caller
+        self._route_probe = route_probe
+
+    def probe_route(self, policy: PluginLlmRoutePolicy) -> PluginLlmRouteCapability:
+        """Probe strict-route support without accepting a request payload."""
+        if self._route_probe is not None:
+            return self._route_probe(policy)
+        return PluginLlmRouteCapability(
+            supported=False,
+            runtime="agent.auxiliary_client",
+            reason=(
+                "the auxiliary runtime cannot lock every fallback/vision route "
+                "or prove provider-side retrieval is disabled"
+            ),
+        )
+
+    def _prepare_route(
+        self, policy: Optional[PluginLlmRoutePolicy]
+    ) -> tuple[Optional[str], Optional[str], Optional[PluginLlmRouteCapability]]:
+        if policy is None:
+            return None, None, None
+        if not policy.provider.strip() or not policy.model.strip():
+            raise ValueError("route_policy requires exact non-empty provider and model")
+        if policy.allow_fallback or policy.allow_vision_reroute or policy.allow_provider_retrieval:
+            raise ValueError(
+                "route_policy must disable fallback, vision reroute, and provider retrieval"
+            )
+        capability = self.probe_route(policy)
+        if not capability.supported:
+            raise PluginLlmRouteUnsupportedError(
+                "Exact plugin LLM route lock is unsupported before payload dispatch: "
+                + (capability.reason or capability.runtime)
+            )
+        if not capability.possible_recipients:
+            raise PluginLlmRouteUnsupportedError(
+                "Exact plugin LLM route lock is unsupported before payload dispatch: "
+                "runtime did not enumerate possible recipients"
+            )
+        return policy.provider.strip(), policy.model.strip(), capability
+
+    @staticmethod
+    def _route_audit(
+        policy: Optional[PluginLlmRoutePolicy],
+        capability: Optional[PluginLlmRouteCapability],
+    ) -> Dict[str, Any]:
+        if policy is None or capability is None:
+            return {"locked": False}
+        return {
+            "locked": True,
+            "runtime": capability.runtime,
+            "possible_recipients": list(capability.possible_recipients),
+            "provider": policy.provider,
+            "model": policy.model,
+            "fallback": policy.allow_fallback,
+            "vision_reroute": policy.allow_vision_reroute,
+            "provider_retrieval": policy.allow_provider_retrieval,
+        }
 
     # -- public sync API ----------------------------------------------------
 
@@ -631,6 +715,7 @@ class PluginLlm:
         agent_id: Optional[str] = None,
         profile: Optional[str] = None,
         purpose: Optional[str] = None,
+        route_policy: Optional[PluginLlmRoutePolicy] = None,
     ) -> PluginLlmCompleteResult:
         """Run a host-owned chat completion against the user's active model.
 
@@ -641,6 +726,9 @@ class PluginLlm:
         ``plugins.entries.<id>.llm.allow_*_override`` (see module
         docstring).
         """
+        route_provider, route_model, route_capability = self._prepare_route(route_policy)
+        provider = route_provider or provider
+        model = route_model or model
         policy = self._policy_loader(self._plugin_id)
         eff_provider, eff_model, eff_agent, eff_profile = _check_overrides(
             policy,
@@ -657,6 +745,7 @@ class PluginLlm:
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=timeout,
+            route_policy=route_policy,
         )
         text = _extract_text(response)
         usage = _extract_usage(response)
@@ -670,6 +759,7 @@ class PluginLlm:
                 "plugin_id": self._plugin_id,
                 "purpose": purpose or "",
                 "profile": eff_profile or "",
+                "route_plan": self._route_audit(route_policy, route_capability),
             },
         )
         logger.info(
@@ -697,6 +787,7 @@ class PluginLlm:
         agent_id: Optional[str] = None,
         profile: Optional[str] = None,
         purpose: Optional[str] = None,
+        route_policy: Optional[PluginLlmRoutePolicy] = None,
     ) -> PluginLlmStructuredResult:
         """Run a bounded host-owned structured completion.
 
@@ -715,6 +806,9 @@ class PluginLlm:
         if not input:
             raise ValueError("complete_structured requires at least one input block")
 
+        route_provider, route_model, route_capability = self._prepare_route(route_policy)
+        provider = route_provider or provider
+        model = route_model or model
         policy = self._policy_loader(self._plugin_id)
         eff_provider, eff_model, eff_agent, eff_profile = _check_overrides(
             policy,
@@ -743,6 +837,7 @@ class PluginLlm:
             max_tokens=max_tokens,
             timeout=timeout,
             extra_body=extra_body,
+            route_policy=route_policy,
         )
         text = _extract_text(response)
         usage = _extract_usage(response)
@@ -761,6 +856,7 @@ class PluginLlm:
                 "plugin_id": self._plugin_id,
                 "purpose": purpose or "",
                 "profile": eff_profile or "",
+                "route_plan": self._route_audit(route_policy, route_capability),
                 "schema_name": schema_name or "",
             },
         )
@@ -786,8 +882,12 @@ class PluginLlm:
         agent_id: Optional[str] = None,
         profile: Optional[str] = None,
         purpose: Optional[str] = None,
+        route_policy: Optional[PluginLlmRoutePolicy] = None,
     ) -> PluginLlmCompleteResult:
         """Async sibling of :meth:`complete`."""
+        route_provider, route_model, route_capability = self._prepare_route(route_policy)
+        provider = route_provider or provider
+        model = route_model or model
         policy = self._policy_loader(self._plugin_id)
         eff_provider, eff_model, eff_agent, eff_profile = _check_overrides(
             policy,
@@ -804,6 +904,7 @@ class PluginLlm:
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=timeout,
+            route_policy=route_policy,
         )
         text = _extract_text(response)
         usage = _extract_usage(response)
@@ -817,6 +918,7 @@ class PluginLlm:
                 "plugin_id": self._plugin_id,
                 "purpose": purpose or "",
                 "profile": eff_profile or "",
+                "route_plan": self._route_audit(route_policy, route_capability),
             },
         )
 
@@ -837,6 +939,7 @@ class PluginLlm:
         agent_id: Optional[str] = None,
         profile: Optional[str] = None,
         purpose: Optional[str] = None,
+        route_policy: Optional[PluginLlmRoutePolicy] = None,
     ) -> PluginLlmStructuredResult:
         """Async sibling of :meth:`complete_structured`."""
         if not instructions or not instructions.strip():
@@ -844,6 +947,9 @@ class PluginLlm:
         if not input:
             raise ValueError("acomplete_structured requires at least one input block")
 
+        route_provider, route_model, route_capability = self._prepare_route(route_policy)
+        provider = route_provider or provider
+        model = route_model or model
         policy = self._policy_loader(self._plugin_id)
         eff_provider, eff_model, eff_agent, eff_profile = _check_overrides(
             policy,
@@ -870,6 +976,7 @@ class PluginLlm:
             max_tokens=max_tokens,
             timeout=timeout,
             extra_body=extra_body,
+            route_policy=route_policy,
         )
         text = _extract_text(response)
         usage = _extract_usage(response)
@@ -888,6 +995,7 @@ class PluginLlm:
                 "plugin_id": self._plugin_id,
                 "purpose": purpose or "",
                 "profile": eff_profile or "",
+                "route_plan": self._route_audit(route_policy, route_capability),
                 "schema_name": schema_name or "",
             },
         )
@@ -927,12 +1035,13 @@ class PluginLlm:
         max_tokens: Optional[int],
         timeout: Optional[float],
         extra_body: Optional[Dict[str, Any]] = None,
+        route_policy: Optional[PluginLlmRoutePolicy] = None,
     ) -> tuple[str, str, Any]:
         """Invoke the host's ``call_llm``. Lazy-imports
         ``agent.auxiliary_client`` to avoid circular deps at plugin
         discovery time."""
         if self._sync_caller is not None:
-            return self._sync_caller(
+            caller_kwargs = dict(
                 messages=messages,
                 provider_override=provider_override,
                 model_override=model_override,
@@ -942,6 +1051,9 @@ class PluginLlm:
                 timeout=timeout,
                 extra_body=extra_body,
             )
+            if route_policy is not None:
+                caller_kwargs["route_policy"] = route_policy
+            return self._sync_caller(**caller_kwargs)
         from agent.auxiliary_client import call_llm
         merged_extra = dict(extra_body or {})
         if profile_override:
@@ -974,9 +1086,10 @@ class PluginLlm:
         max_tokens: Optional[int],
         timeout: Optional[float],
         extra_body: Optional[Dict[str, Any]] = None,
+        route_policy: Optional[PluginLlmRoutePolicy] = None,
     ) -> tuple[str, str, Any]:
         if self._async_caller is not None:
-            return await self._async_caller(
+            caller_kwargs: Dict[str, Any] = dict(
                 messages=messages,
                 provider_override=provider_override,
                 model_override=model_override,
@@ -986,6 +1099,9 @@ class PluginLlm:
                 timeout=timeout,
                 extra_body=extra_body,
             )
+            if route_policy is not None:
+                caller_kwargs["route_policy"] = route_policy
+            return await self._async_caller(**caller_kwargs)
         from agent.auxiliary_client import async_call_llm
         merged_extra = dict(extra_body or {})
         if profile_override:
@@ -1019,6 +1135,9 @@ def make_plugin_llm_for_test(
     policy: _TrustPolicy,
     sync_caller: Optional[Callable[..., Any]] = None,
     async_caller: Optional[Callable[..., Awaitable[Any]]] = None,
+    route_probe: Optional[
+        Callable[[PluginLlmRoutePolicy], PluginLlmRouteCapability]
+    ] = None,
 ) -> PluginLlm:
     """Construct a :class:`PluginLlm` with an injected policy and caller.
 
@@ -1030,6 +1149,7 @@ def make_plugin_llm_for_test(
         policy_loader=lambda _pid: policy,
         sync_caller=sync_caller,
         async_caller=async_caller,
+        route_probe=route_probe,
     )
 
 
