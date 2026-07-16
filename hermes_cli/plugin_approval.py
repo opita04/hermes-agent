@@ -37,6 +37,12 @@ class PluginApprovalProposal:
     nonce: str
     implementation: str
     evidence_plan_id: str = ""
+    purpose_hash: str = ""
+    context_hash: str = ""
+    prompt_hash: str = ""
+    route_hash: str = ""
+    dispatch_plan_id: str = ""
+    max_attempts: int = 0
 
     def __post_init__(self) -> None:
         fields = (
@@ -62,9 +68,21 @@ class PluginApprovalProposal:
         ):
             raise ValueError("plugin approval egress must be an exact tuple of strings")
         object.__setattr__(self, "egress", tuple(item.strip() for item in self.egress))
-        if not isinstance(self.evidence_plan_id, str):
-            raise TypeError("plugin approval evidence_plan_id must be a string")
-        object.__setattr__(self, "evidence_plan_id", self.evidence_plan_id.strip())
+        optional_bindings = (
+            "evidence_plan_id",
+            "purpose_hash",
+            "context_hash",
+            "prompt_hash",
+            "route_hash",
+            "dispatch_plan_id",
+        )
+        for name in optional_bindings:
+            value = getattr(self, name)
+            if not isinstance(value, str):
+                raise TypeError(f"plugin approval {name} must be a string")
+            object.__setattr__(self, name, value.strip())
+        if isinstance(self.max_attempts, bool) or self.max_attempts < 0:
+            raise ValueError("plugin approval max_attempts must be non-negative")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -97,6 +115,12 @@ class PluginApprovalExpectation:
     nonce: str
     implementation: str
     evidence_plan_id: str = ""
+    purpose_hash: str = ""
+    context_hash: str = ""
+    prompt_hash: str = ""
+    route_hash: str = ""
+    dispatch_plan_id: str = ""
+    max_attempts: int = 0
 
 
 _APPROVAL_SEAL = object()
@@ -125,6 +149,12 @@ class HostPluginApproval:
         "nonce",
         "implementation",
         "evidence_plan_id",
+        "purpose_hash",
+        "context_hash",
+        "prompt_hash",
+        "route_hash",
+        "dispatch_plan_id",
+        "max_attempts",
         "issued_at",
         "expires_at",
         "_seal",
@@ -166,6 +196,12 @@ class HostPluginApproval:
         self.nonce = proposal.nonce
         self.implementation = proposal.implementation
         self.evidence_plan_id = proposal.evidence_plan_id
+        self.purpose_hash = proposal.purpose_hash
+        self.context_hash = proposal.context_hash
+        self.prompt_hash = proposal.prompt_hash
+        self.route_hash = proposal.route_hash
+        self.dispatch_plan_id = proposal.dispatch_plan_id
+        self.max_attempts = proposal.max_attempts
         self.issued_at = issued_at
         self.expires_at = expires_at
         self._seal = _APPROVAL_SEAL
@@ -340,6 +376,12 @@ def approval_expectation(
         nonce=proposal.nonce,
         implementation=proposal.implementation,
         evidence_plan_id=proposal.evidence_plan_id,
+        purpose_hash=proposal.purpose_hash,
+        context_hash=proposal.context_hash,
+        prompt_hash=proposal.prompt_hash,
+        route_hash=proposal.route_hash,
+        dispatch_plan_id=proposal.dispatch_plan_id,
+        max_attempts=proposal.max_attempts,
     )
 
 

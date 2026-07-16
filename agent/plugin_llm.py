@@ -69,6 +69,12 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Union
 
+from hermes_cli.plugin_approval import (
+    HostPluginApproval,
+    PluginApprovalError,
+    PluginApprovalExpectation,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -207,41 +213,91 @@ class PluginLlmDispatchReceipt:
 
 
 _ACTIVE_ROUTE_SEAL = object()
+_DISPATCH_PLAN_SEAL = object()
+PLUGIN_LLM_DISPATCH_IMPLEMENTATION = "host-plugin-llm-dispatch:v1"
 
 
-class PluginLlmActiveRouteCapability:
-    """Opaque process-local right to dispatch once on the locked active route."""
+class PluginLlmDispatchPlan:
+    """Sealed, non-authoritative description of one exact logical model call."""
 
     __slots__ = (
-        "capability_id", "operation_hash", "requested_provider", "requested_model",
-        "provider", "model", "origin",
-        "runtime", "_route", "_seal", "_lock", "_dispatched",
+        "plan_id", "plugin_id", "operation_hash", "purpose_hash", "context_hash",
+        "prompt_hash", "task_hash", "run_id", "nonce", "implementation",
+        "max_attempts", "requested_provider", "requested_model", "provider", "model",
+        "origin", "runtime", "route_hash", "_route", "_seal", "_owner_id",
     )
 
     def __init__(
-        self,
-        *,
-        _seal: object,
-        operation_hash: str,
-        route: PluginLlmRouteCapability,
-        provider: str,
-        model: str,
+        self, *, _seal: object, _owner_id: str, plugin_id: str,
+        operation_hash: str, purpose_hash: str, context_hash: str, prompt_hash: str,
+        task_hash: str, run_id: str, nonce: str, implementation: str,
+        max_attempts: int, route: PluginLlmRouteCapability, provider: str, model: str,
     ) -> None:
+        if _seal is not _DISPATCH_PLAN_SEAL:
+            raise TypeError("dispatch plans can only be created by PluginLlm")
+        transport = route._transport_capability
+        actual_provider = str(getattr(transport, "provider", "") or provider)
+        actual_model = str(getattr(transport, "model", "") or model)
+        origin = route.possible_recipients[0]
+        self.plan_id = str(uuid.uuid4())
+        self.plugin_id = plugin_id
+        self.operation_hash = operation_hash
+        self.purpose_hash = purpose_hash
+        self.context_hash = context_hash
+        self.prompt_hash = prompt_hash
+        self.task_hash = task_hash
+        self.run_id = run_id
+        self.nonce = nonce
+        self.implementation = implementation
+        self.max_attempts = max_attempts
+        self.requested_provider = provider
+        self.requested_model = model
+        self.provider = actual_provider
+        self.model = actual_model
+        self.origin = origin
+        self.runtime = route.runtime
+        self.route_hash = plugin_llm_payload_hash({
+            "requested_provider": provider, "requested_model": model,
+            "provider": actual_provider, "model": actual_model,
+            "origin": origin, "runtime": route.runtime,
+        })
+        self._route = route
+        self._seal = _DISPATCH_PLAN_SEAL
+        self._owner_id = _owner_id
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if hasattr(self, name):
+            raise AttributeError("dispatch plan bindings are immutable")
+        object.__setattr__(self, name, value)
+
+
+class PluginLlmActiveRouteCapability:
+    """Approval-bound right to make bounded exact attempts for one logical call."""
+
+    __slots__ = (
+        "capability_id", "approval_id", "plan_id", "plugin_id", "operation_hash",
+        "purpose_hash", "context_hash", "prompt_hash", "task_hash", "run_id", "nonce",
+        "implementation", "max_attempts", "route_hash", "requested_provider",
+        "requested_model", "provider", "model", "origin", "runtime", "_route",
+        "_seal", "_lock", "_attempts_claimed",
+    )
+
+    def __init__(self, *, _seal: object, approval_id: str, plan: PluginLlmDispatchPlan) -> None:
         if _seal is not _ACTIVE_ROUTE_SEAL:
             raise TypeError("active route capabilities can only be minted by PluginLlm")
         self.capability_id = str(uuid.uuid4())
-        self.operation_hash = operation_hash
-        self.requested_provider = provider
-        self.requested_model = model
-        transport = route._transport_capability
-        self.provider = str(getattr(transport, "provider", "") or provider)
-        self.model = str(getattr(transport, "model", "") or model)
-        self.origin = route.possible_recipients[0]
-        self.runtime = route.runtime
-        self._route = route
+        self.approval_id = approval_id
+        for name in (
+            "plan_id", "plugin_id", "operation_hash", "purpose_hash", "context_hash",
+            "prompt_hash", "task_hash", "run_id", "nonce", "implementation",
+            "max_attempts", "route_hash", "requested_provider", "requested_model",
+            "provider", "model", "origin", "runtime",
+        ):
+            object.__setattr__(self, name, getattr(plan, name))
+        self._route = plan._route
         self._seal = _ACTIVE_ROUTE_SEAL
         self._lock = threading.Lock()
-        self._dispatched = False
+        self._attempts_claimed = 0
 
     def __setattr__(self, name: str, value: object) -> None:
         if hasattr(self, name):
@@ -251,17 +307,24 @@ class PluginLlmActiveRouteCapability:
     @property
     def dispatched(self) -> bool:
         with self._lock:
-            return self._dispatched
+            return self._attempts_claimed > 0
 
-    def _claim(self) -> None:
+    @property
+    def attempts_claimed(self) -> int:
+        with self._lock:
+            return self._attempts_claimed
+
+    def _claim(self, attempt: int) -> None:
         if self._seal is not _ACTIVE_ROUTE_SEAL:
             raise PluginLlmRouteUnsupportedError("active route capability is invalid")
         with self._lock:
-            if self._dispatched:
+            expected = self._attempts_claimed + 1
+            if attempt != expected or attempt > self.max_attempts:
                 raise PluginLlmRouteUnsupportedError(
-                    "active route capability permits exactly one dispatch"
+                    f"locked dispatch attempt must be exact next attempt {expected} "
+                    f"within approved maximum {self.max_attempts}"
                 )
-            object.__setattr__(self, "_dispatched", True)
+            object.__setattr__(self, "_attempts_claimed", attempt)
 
 
 def plugin_llm_payload_hash(value: Any) -> str:
@@ -742,6 +805,9 @@ class PluginLlm:
         self._async_caller = async_caller
         self._route_probe = route_probe
         self._active_route_loader = active_route_loader
+        self._dispatch_owner_id = str(uuid.uuid4())
+        self._dispatch_plans: Dict[str, tuple[PluginLlmDispatchPlan, str, bool]] = {}
+        self._dispatch_plan_lock = threading.Lock()
 
     def _active_route(self) -> tuple[str, str]:
         if self._active_route_loader is not None:
@@ -760,17 +826,67 @@ class PluginLlm:
             raise PluginLlmRouteUnsupportedError("active model is empty")
         return provider, model
 
-    def lock_active_route(
+    @staticmethod
+    def _dispatch_plan_digest(plan: PluginLlmDispatchPlan) -> str:
+        return plugin_llm_payload_hash({
+            name: getattr(plan, name)
+            for name in (
+                "plan_id", "plugin_id", "operation_hash", "purpose_hash",
+                "context_hash", "prompt_hash", "task_hash", "run_id", "nonce",
+                "implementation", "max_attempts", "requested_provider",
+                "requested_model", "provider", "model", "origin", "runtime",
+                "route_hash",
+            )
+        })
+
+    @staticmethod
+    def _locked_route_hash(capability: PluginLlmActiveRouteCapability) -> str:
+        route = capability._route
+        transport = route._transport_capability
+        provider = str(
+            getattr(transport, "provider", "") or capability.requested_provider
+        )
+        model = str(getattr(transport, "model", "") or capability.requested_model)
+        origin = route.possible_recipients[0] if len(route.possible_recipients) == 1 else ""
+        return plugin_llm_payload_hash({
+            "requested_provider": capability.requested_provider,
+            "requested_model": capability.requested_model,
+            "provider": provider,
+            "model": model,
+            "origin": origin,
+            "runtime": route.runtime,
+        })
+
+    def plan_locked_dispatch(
         self,
-        operation_hash: str,
+        messages: List[Dict[str, Any]],
         *,
+        operation_hash: str,
+        purpose_hash: str,
+        context_hash: str,
+        task_hash: str,
+        run_id: str,
+        nonce: str,
+        implementation: str = PLUGIN_LLM_DISPATCH_IMPLEMENTATION,
+        max_attempts: int = 2,
         allow_fallback: bool = False,
         allow_vision_reroute: bool = False,
         allow_provider_retrieval: bool = False,
-    ) -> PluginLlmActiveRouteCapability:
-        """Lock the current active provider/model without override authority."""
-        if not isinstance(operation_hash, str) or not operation_hash.strip():
-            raise ValueError("operation_hash must be a non-empty string")
+    ) -> PluginLlmDispatchPlan:
+        """Seal one exact logical call for a host approval UI to approve."""
+        bindings = {
+            "operation_hash": operation_hash,
+            "purpose_hash": purpose_hash,
+            "context_hash": context_hash,
+            "task_hash": task_hash,
+            "run_id": run_id,
+            "nonce": nonce,
+            "implementation": implementation,
+        }
+        if any(not isinstance(value, str) or not value.strip() for value in bindings.values()):
+            raise ValueError("locked dispatch bindings must be non-empty strings")
+        if isinstance(max_attempts, bool) or max_attempts not in (1, 2):
+            raise ValueError("locked dispatch max_attempts must be 1 or 2")
         if allow_fallback or allow_vision_reroute or allow_provider_retrieval:
             raise ValueError(
                 "active route lock requires no fallback, vision reroute, or retrieval"
@@ -787,16 +903,86 @@ class PluginLlm:
                 "active plugin LLM route cannot prove one exact HTTPS recipient: "
                 + (route.reason or route.runtime)
             )
-        return PluginLlmActiveRouteCapability(
-            _seal=_ACTIVE_ROUTE_SEAL,
+        plan = PluginLlmDispatchPlan(
+            _seal=_DISPATCH_PLAN_SEAL,
+            _owner_id=self._dispatch_owner_id,
+            plugin_id=self._plugin_id,
             operation_hash=operation_hash.strip(),
+            purpose_hash=purpose_hash.strip(),
+            context_hash=context_hash.strip(),
+            prompt_hash=plugin_llm_payload_hash(messages),
+            task_hash=task_hash.strip(),
+            run_id=run_id.strip(),
+            nonce=nonce.strip(),
+            implementation=implementation.strip(),
+            max_attempts=max_attempts,
             route=route,
             provider=provider,
             model=model,
         )
+        with self._dispatch_plan_lock:
+            self._dispatch_plans[plan.plan_id] = (
+                plan, self._dispatch_plan_digest(plan), False
+            )
+        return plan
 
-    @staticmethod
+    def issue_locked_dispatch(
+        self, approval: HostPluginApproval, plan: PluginLlmDispatchPlan
+    ) -> PluginLlmActiveRouteCapability:
+        """Consume exact explicit host approval and mint bounded dispatch authority."""
+        if not isinstance(approval, HostPluginApproval) or not isinstance(
+            plan, PluginLlmDispatchPlan
+        ):
+            raise PluginLlmRouteUnsupportedError(
+                "host approval and sealed dispatch plan are required"
+            )
+        with self._dispatch_plan_lock:
+            state = self._dispatch_plans.get(plan.plan_id)
+            if (
+                plan._seal is not _DISPATCH_PLAN_SEAL
+                or plan._owner_id != self._dispatch_owner_id
+                or state is None
+                or state[0] is not plan
+                or state[1] != self._dispatch_plan_digest(plan)
+            ):
+                raise PluginLlmRouteUnsupportedError("dispatch plan seal or bindings are invalid")
+            if state[2]:
+                raise PluginLlmRouteUnsupportedError("dispatch plan was already consumed")
+            expectation = PluginApprovalExpectation(
+                plugin_id=plan.plugin_id,
+                request_id=approval.request_id,
+                principal_subject=approval.principal_subject,
+                session_id=approval.session_id,
+                surface=approval.surface,
+                profile=approval.profile,
+                operation_hash=plan.operation_hash,
+                task_hash=plan.task_hash,
+                evidence_authority_hash="none",
+                exact_budget_hash=plugin_llm_payload_hash({"max_attempts": plan.max_attempts}),
+                risk=approval.risk,
+                distinct_approver_required=approval.distinct_approver_required,
+                egress=(plan.origin,),
+                run_id=plan.run_id,
+                nonce=plan.nonce,
+                implementation=plan.implementation,
+                purpose_hash=plan.purpose_hash,
+                context_hash=plan.context_hash,
+                prompt_hash=plan.prompt_hash,
+                route_hash=plan.route_hash,
+                dispatch_plan_id=plan.plan_id,
+                max_attempts=plan.max_attempts,
+            )
+            try:
+                approval.consume(expectation)
+            except PluginApprovalError as exc:
+                raise PluginLlmRouteUnsupportedError(str(exc)) from exc
+            self._dispatch_plans[plan.plan_id] = (state[0], state[1], True)
+        return PluginLlmActiveRouteCapability(
+            _seal=_ACTIVE_ROUTE_SEAL, approval_id=approval.approval_id, plan=plan
+        )
+
     def _validate_locked_dispatch(
+        self,
         capability: PluginLlmActiveRouteCapability,
         *,
         messages: List[Dict[str, Any]],
@@ -805,26 +991,39 @@ class PluginLlm:
         attempt: int,
         context_hash: str,
         prompt_hash: str,
+        task_hash: str,
+        run_id: str,
+        nonce: str,
+        implementation: str,
     ) -> None:
         if (
             not isinstance(capability, PluginLlmActiveRouteCapability)
             or capability._seal is not _ACTIVE_ROUTE_SEAL
         ):
             raise PluginLlmRouteUnsupportedError("active route capability is invalid")
+        if (
+            capability._route.supported is not True
+            or self._locked_route_hash(capability) != capability.route_hash
+        ):
+            raise PluginLlmRouteUnsupportedError("locked dispatch route binding mismatch")
         bindings = {
             "operation_hash": operation_hash,
             "purpose_hash": purpose_hash,
             "context_hash": context_hash,
             "prompt_hash": prompt_hash,
+            "task_hash": task_hash,
+            "run_id": run_id,
+            "nonce": nonce,
+            "implementation": implementation,
         }
         if any(not isinstance(value, str) or not value.strip() for value in bindings.values()):
-            raise ValueError("locked dispatch hashes must be non-empty strings")
-        if operation_hash != capability.operation_hash:
-            raise PluginLlmRouteUnsupportedError("locked dispatch operation_hash mismatch")
-        if isinstance(attempt, bool) or attempt != 1:
-            raise PluginLlmRouteUnsupportedError(
-                "active route capability permits only dispatch attempt 1"
-            )
+            raise ValueError("locked dispatch bindings must be non-empty strings")
+        expected = {"plugin_id": self._plugin_id, **bindings}
+        for name, value in expected.items():
+            if getattr(capability, name) != value:
+                raise PluginLlmRouteUnsupportedError(f"locked dispatch {name} mismatch")
+        if isinstance(attempt, bool) or attempt < 1 or attempt > capability.max_attempts:
+            raise PluginLlmRouteUnsupportedError("locked dispatch attempt is outside approval")
         if prompt_hash != plugin_llm_payload_hash(messages):
             raise PluginLlmRouteUnsupportedError("locked dispatch prompt_hash mismatch")
 
@@ -835,6 +1034,7 @@ class PluginLlm:
         purpose_hash: str,
         context_hash: str,
         prompt_hash: str,
+        attempt: int,
         provider: str,
         model: str,
         response: Any,
@@ -853,7 +1053,7 @@ class PluginLlm:
             actual_provider=provider,
             actual_model=actual_model,
             actual_origin=capability.origin,
-            attempt_count=1,
+            attempt_count=attempt,
             rerouted=False,
             retrieval_used=False,
             capability_id=capability.capability_id,
@@ -883,39 +1083,32 @@ class PluginLlm:
         attempt: int,
         context_hash: str,
         prompt_hash: str,
+        task_hash: str,
+        run_id: str,
+        nonce: str,
+        implementation: str,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         timeout: Optional[float] = None,
     ) -> PluginLlmCompleteResult:
-        """Consume an active-route capability for exactly one sync dispatch."""
+        """Consume one exact approved attempt before any provider call."""
         self._validate_locked_dispatch(
-            capability,
-            messages=messages,
-            operation_hash=operation_hash,
-            purpose_hash=purpose_hash,
-            attempt=attempt,
-            context_hash=context_hash,
-            prompt_hash=prompt_hash,
+            capability, messages=messages, operation_hash=operation_hash,
+            purpose_hash=purpose_hash, attempt=attempt, context_hash=context_hash,
+            prompt_hash=prompt_hash, task_hash=task_hash, run_id=run_id, nonce=nonce,
+            implementation=implementation,
         )
-        capability._claim()
+        capability._claim(attempt)
         provider, model, response = self._invoke_sync(
-            messages=messages,
-            provider_override=capability.provider,
-            model_override=capability.model,
-            profile_override=None,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=timeout,
+            messages=messages, provider_override=capability.provider,
+            model_override=capability.model, profile_override=None,
+            temperature=temperature, max_tokens=max_tokens, timeout=timeout,
             route_policy=PluginLlmRoutePolicy(capability.provider, capability.model),
             route_capability=capability._route,
         )
         result = self._locked_result(
-            capability=capability,
-            purpose_hash=purpose_hash,
-            context_hash=context_hash,
-            prompt_hash=prompt_hash,
-            provider=provider,
-            model=model,
+            capability=capability, purpose_hash=purpose_hash, context_hash=context_hash,
+            prompt_hash=prompt_hash, attempt=attempt, provider=provider, model=model,
             response=response,
         )
         result.audit["plugin_id"] = self._plugin_id
@@ -931,39 +1124,32 @@ class PluginLlm:
         attempt: int,
         context_hash: str,
         prompt_hash: str,
+        task_hash: str,
+        run_id: str,
+        nonce: str,
+        implementation: str,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         timeout: Optional[float] = None,
     ) -> PluginLlmCompleteResult:
         """Async sibling of :meth:`dispatch_locked`."""
         self._validate_locked_dispatch(
-            capability,
-            messages=messages,
-            operation_hash=operation_hash,
-            purpose_hash=purpose_hash,
-            attempt=attempt,
-            context_hash=context_hash,
-            prompt_hash=prompt_hash,
+            capability, messages=messages, operation_hash=operation_hash,
+            purpose_hash=purpose_hash, attempt=attempt, context_hash=context_hash,
+            prompt_hash=prompt_hash, task_hash=task_hash, run_id=run_id, nonce=nonce,
+            implementation=implementation,
         )
-        capability._claim()
+        capability._claim(attempt)
         provider, model, response = await self._invoke_async(
-            messages=messages,
-            provider_override=capability.provider,
-            model_override=capability.model,
-            profile_override=None,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=timeout,
+            messages=messages, provider_override=capability.provider,
+            model_override=capability.model, profile_override=None,
+            temperature=temperature, max_tokens=max_tokens, timeout=timeout,
             route_policy=PluginLlmRoutePolicy(capability.provider, capability.model),
             route_capability=capability._route,
         )
         result = self._locked_result(
-            capability=capability,
-            purpose_hash=purpose_hash,
-            context_hash=context_hash,
-            prompt_hash=prompt_hash,
-            provider=provider,
-            model=model,
+            capability=capability, purpose_hash=purpose_hash, context_hash=context_hash,
+            prompt_hash=prompt_hash, attempt=attempt, provider=provider, model=model,
             response=response,
         )
         result.audit["plugin_id"] = self._plugin_id
@@ -1573,6 +1759,7 @@ def make_plugin_llm_for_test(
 
 
 __all__ = [
+    "PLUGIN_LLM_DISPATCH_IMPLEMENTATION",
     "PluginLlm",
     "PluginLlmTextInput",
     "PluginLlmImageInput",
@@ -1582,6 +1769,7 @@ __all__ = [
     "PluginLlmStructuredResult",
     "PluginLlmActiveRouteCapability",
     "PluginLlmDispatchReceipt",
+    "PluginLlmDispatchPlan",
     "PluginLlmRouteCapability",
     "PluginLlmRoutePolicy",
     "PluginLlmRouteUnsupportedError",
