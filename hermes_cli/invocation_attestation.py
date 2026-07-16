@@ -7,7 +7,6 @@ Surface names are never treated as authentication evidence.
 from __future__ import annotations
 
 import os
-import threading
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -44,8 +43,7 @@ class HostInvocationAttestation:
 _current: ContextVar[HostInvocationAttestation | None] = ContextVar(
     "hermes_host_invocation_attestation", default=None
 )
-_active_lock = threading.RLock()
-_active_by_session: dict[str, list[HostInvocationAttestation]] = {}
+
 
 
 def _issued_at() -> str:
@@ -96,39 +94,20 @@ def unavailable_attestation(
     )
 
 
-def current_invocation_attestation(
-    *, task_id: str | None = None
-) -> HostInvocationAttestation | None:
-    """Read current task provenance, with an exact session lookup for tool threads."""
-    value = _current.get()
-    if value is not None:
-        return value
-    if not task_id:
-        return None
-    with _active_lock:
-        values = _active_by_session.get(str(task_id), ())
-        return values[-1] if values else None
+def current_invocation_attestation() -> HostInvocationAttestation | None:
+    """Read directly propagated provenance from the current execution context."""
+    return _current.get()
 
 
 @contextmanager
 def invocation_attestation_scope(
     value: HostInvocationAttestation,
 ) -> Iterator[HostInvocationAttestation]:
-    """Bind provenance to this context and exact-session worker dispatches."""
+    """Bind provenance to this execution context for direct propagation."""
     token: Token[HostInvocationAttestation | None] = _current.set(value)
-    if value.session_id:
-        with _active_lock:
-            _active_by_session.setdefault(value.session_id, []).append(value)
     try:
         yield value
     finally:
-        if value.session_id:
-            with _active_lock:
-                values = _active_by_session.get(value.session_id, [])
-                if value in values:
-                    values.remove(value)
-                if not values:
-                    _active_by_session.pop(value.session_id, None)
         _current.reset(token)
 
 

@@ -60,9 +60,12 @@ supports.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import re
+import threading
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Union
 
@@ -134,6 +137,7 @@ class PluginLlmCompleteResult:
     agent_id: str
     usage: PluginLlmUsage = field(default_factory=PluginLlmUsage)
     audit: Dict[str, Any] = field(default_factory=dict)
+    dispatch_receipt: Optional["PluginLlmDispatchReceipt"] = None
 
 
 @dataclass
@@ -179,6 +183,93 @@ class PluginLlmRouteCapability:
 
 class PluginLlmRouteUnsupportedError(RuntimeError):
     """Raised before payload dispatch when exact routing cannot be guaranteed."""
+
+
+@dataclass(frozen=True, slots=True)
+class PluginLlmDispatchReceipt:
+    """Host-observed attribution for one completed strict dispatch."""
+
+    requested_provider: str
+    requested_model: str
+    requested_origin: str
+    actual_provider: str
+    actual_model: str
+    actual_origin: str
+    attempt_count: int
+    rerouted: bool
+    retrieval_used: bool
+    capability_id: str
+    operation_hash: str
+    purpose_hash: str
+    context_hash: str
+    prompt_hash: str
+    result_hash: str
+
+
+_ACTIVE_ROUTE_SEAL = object()
+
+
+class PluginLlmActiveRouteCapability:
+    """Opaque process-local right to dispatch once on the locked active route."""
+
+    __slots__ = (
+        "capability_id", "operation_hash", "requested_provider", "requested_model",
+        "provider", "model", "origin",
+        "runtime", "_route", "_seal", "_lock", "_dispatched",
+    )
+
+    def __init__(
+        self,
+        *,
+        _seal: object,
+        operation_hash: str,
+        route: PluginLlmRouteCapability,
+        provider: str,
+        model: str,
+    ) -> None:
+        if _seal is not _ACTIVE_ROUTE_SEAL:
+            raise TypeError("active route capabilities can only be minted by PluginLlm")
+        self.capability_id = str(uuid.uuid4())
+        self.operation_hash = operation_hash
+        self.requested_provider = provider
+        self.requested_model = model
+        transport = route._transport_capability
+        self.provider = str(getattr(transport, "provider", "") or provider)
+        self.model = str(getattr(transport, "model", "") or model)
+        self.origin = route.possible_recipients[0]
+        self.runtime = route.runtime
+        self._route = route
+        self._seal = _ACTIVE_ROUTE_SEAL
+        self._lock = threading.Lock()
+        self._dispatched = False
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if hasattr(self, name):
+            raise AttributeError("active route capability bindings are immutable")
+        object.__setattr__(self, name, value)
+
+    @property
+    def dispatched(self) -> bool:
+        with self._lock:
+            return self._dispatched
+
+    def _claim(self) -> None:
+        if self._seal is not _ACTIVE_ROUTE_SEAL:
+            raise PluginLlmRouteUnsupportedError("active route capability is invalid")
+        with self._lock:
+            if self._dispatched:
+                raise PluginLlmRouteUnsupportedError(
+                    "active route capability permits exactly one dispatch"
+                )
+            object.__setattr__(self, "_dispatched", True)
+
+
+def plugin_llm_payload_hash(value: Any) -> str:
+    """Canonical SHA-256 used to bind prompts, context, purpose, and results."""
+    encoded = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -643,12 +734,240 @@ class PluginLlm:
         route_probe: Optional[
             Callable[[PluginLlmRoutePolicy], PluginLlmRouteCapability]
         ] = None,
+        active_route_loader: Optional[Callable[[], tuple[str, str]]] = None,
     ) -> None:
         self._plugin_id = plugin_id
         self._policy_loader = policy_loader or _resolve_trust_policy
         self._sync_caller = sync_caller
         self._async_caller = async_caller
         self._route_probe = route_probe
+        self._active_route_loader = active_route_loader
+
+    def _active_route(self) -> tuple[str, str]:
+        if self._active_route_loader is not None:
+            provider, model = self._active_route_loader()
+        else:
+            from agent.auxiliary_client import _read_main_model, _read_main_provider
+
+            provider, model = _read_main_provider(), _read_main_model()
+        provider = str(provider or "").strip()
+        model = str(model or "").strip()
+        if not provider or provider.lower() in {"auto", "main", "custom", "vision"}:
+            raise PluginLlmRouteUnsupportedError(
+                "active provider does not identify one strict transport"
+            )
+        if not model:
+            raise PluginLlmRouteUnsupportedError("active model is empty")
+        return provider, model
+
+    def lock_active_route(
+        self,
+        operation_hash: str,
+        *,
+        allow_fallback: bool = False,
+        allow_vision_reroute: bool = False,
+        allow_provider_retrieval: bool = False,
+    ) -> PluginLlmActiveRouteCapability:
+        """Lock the current active provider/model without override authority."""
+        if not isinstance(operation_hash, str) or not operation_hash.strip():
+            raise ValueError("operation_hash must be a non-empty string")
+        if allow_fallback or allow_vision_reroute or allow_provider_retrieval:
+            raise ValueError(
+                "active route lock requires no fallback, vision reroute, or retrieval"
+            )
+        provider, model = self._active_route()
+        policy = PluginLlmRoutePolicy(provider=provider, model=model)
+        route = self.probe_route(policy)
+        if (
+            not route.supported
+            or len(route.possible_recipients) != 1
+            or not route.possible_recipients[0].startswith("https://")
+        ):
+            raise PluginLlmRouteUnsupportedError(
+                "active plugin LLM route cannot prove one exact HTTPS recipient: "
+                + (route.reason or route.runtime)
+            )
+        return PluginLlmActiveRouteCapability(
+            _seal=_ACTIVE_ROUTE_SEAL,
+            operation_hash=operation_hash.strip(),
+            route=route,
+            provider=provider,
+            model=model,
+        )
+
+    @staticmethod
+    def _validate_locked_dispatch(
+        capability: PluginLlmActiveRouteCapability,
+        *,
+        messages: List[Dict[str, Any]],
+        operation_hash: str,
+        purpose_hash: str,
+        attempt: int,
+        context_hash: str,
+        prompt_hash: str,
+    ) -> None:
+        if (
+            not isinstance(capability, PluginLlmActiveRouteCapability)
+            or capability._seal is not _ACTIVE_ROUTE_SEAL
+        ):
+            raise PluginLlmRouteUnsupportedError("active route capability is invalid")
+        bindings = {
+            "operation_hash": operation_hash,
+            "purpose_hash": purpose_hash,
+            "context_hash": context_hash,
+            "prompt_hash": prompt_hash,
+        }
+        if any(not isinstance(value, str) or not value.strip() for value in bindings.values()):
+            raise ValueError("locked dispatch hashes must be non-empty strings")
+        if operation_hash != capability.operation_hash:
+            raise PluginLlmRouteUnsupportedError("locked dispatch operation_hash mismatch")
+        if isinstance(attempt, bool) or attempt != 1:
+            raise PluginLlmRouteUnsupportedError(
+                "active route capability permits only dispatch attempt 1"
+            )
+        if prompt_hash != plugin_llm_payload_hash(messages):
+            raise PluginLlmRouteUnsupportedError("locked dispatch prompt_hash mismatch")
+
+    @staticmethod
+    def _locked_result(
+        *,
+        capability: PluginLlmActiveRouteCapability,
+        purpose_hash: str,
+        context_hash: str,
+        prompt_hash: str,
+        provider: str,
+        model: str,
+        response: Any,
+    ) -> PluginLlmCompleteResult:
+        text = _extract_text(response)
+        actual_model = str(getattr(response, "model", "") or model).strip()
+        rerouted = provider != capability.provider or actual_model != capability.model
+        if rerouted:
+            raise PluginLlmRouteUnsupportedError(
+                "strict dispatch attribution did not match the locked active route"
+            )
+        receipt = PluginLlmDispatchReceipt(
+            requested_provider=capability.requested_provider,
+            requested_model=capability.requested_model,
+            requested_origin=capability.origin,
+            actual_provider=provider,
+            actual_model=actual_model,
+            actual_origin=capability.origin,
+            attempt_count=1,
+            rerouted=False,
+            retrieval_used=False,
+            capability_id=capability.capability_id,
+            operation_hash=capability.operation_hash,
+            purpose_hash=purpose_hash,
+            context_hash=context_hash,
+            prompt_hash=prompt_hash,
+            result_hash=plugin_llm_payload_hash(text),
+        )
+        return PluginLlmCompleteResult(
+            text=text,
+            provider=provider,
+            model=actual_model,
+            agent_id="default",
+            usage=_extract_usage(response),
+            audit={"plugin_id": "", "route_plan": {"locked": True}},
+            dispatch_receipt=receipt,
+        )
+
+    def dispatch_locked(
+        self,
+        capability: PluginLlmActiveRouteCapability,
+        messages: List[Dict[str, Any]],
+        *,
+        operation_hash: str,
+        purpose_hash: str,
+        attempt: int,
+        context_hash: str,
+        prompt_hash: str,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> PluginLlmCompleteResult:
+        """Consume an active-route capability for exactly one sync dispatch."""
+        self._validate_locked_dispatch(
+            capability,
+            messages=messages,
+            operation_hash=operation_hash,
+            purpose_hash=purpose_hash,
+            attempt=attempt,
+            context_hash=context_hash,
+            prompt_hash=prompt_hash,
+        )
+        capability._claim()
+        provider, model, response = self._invoke_sync(
+            messages=messages,
+            provider_override=capability.provider,
+            model_override=capability.model,
+            profile_override=None,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            route_policy=PluginLlmRoutePolicy(capability.provider, capability.model),
+            route_capability=capability._route,
+        )
+        result = self._locked_result(
+            capability=capability,
+            purpose_hash=purpose_hash,
+            context_hash=context_hash,
+            prompt_hash=prompt_hash,
+            provider=provider,
+            model=model,
+            response=response,
+        )
+        result.audit["plugin_id"] = self._plugin_id
+        return result
+
+    async def adispatch_locked(
+        self,
+        capability: PluginLlmActiveRouteCapability,
+        messages: List[Dict[str, Any]],
+        *,
+        operation_hash: str,
+        purpose_hash: str,
+        attempt: int,
+        context_hash: str,
+        prompt_hash: str,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> PluginLlmCompleteResult:
+        """Async sibling of :meth:`dispatch_locked`."""
+        self._validate_locked_dispatch(
+            capability,
+            messages=messages,
+            operation_hash=operation_hash,
+            purpose_hash=purpose_hash,
+            attempt=attempt,
+            context_hash=context_hash,
+            prompt_hash=prompt_hash,
+        )
+        capability._claim()
+        provider, model, response = await self._invoke_async(
+            messages=messages,
+            provider_override=capability.provider,
+            model_override=capability.model,
+            profile_override=None,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            route_policy=PluginLlmRoutePolicy(capability.provider, capability.model),
+            route_capability=capability._route,
+        )
+        result = self._locked_result(
+            capability=capability,
+            purpose_hash=purpose_hash,
+            context_hash=context_hash,
+            prompt_hash=prompt_hash,
+            provider=provider,
+            model=model,
+            response=response,
+        )
+        result.audit["plugin_id"] = self._plugin_id
+        return result
 
     def probe_route(self, policy: PluginLlmRoutePolicy) -> PluginLlmRouteCapability:
         """Probe strict-route support without accepting a request payload."""
@@ -1236,6 +1555,7 @@ def make_plugin_llm_for_test(
     route_probe: Optional[
         Callable[[PluginLlmRoutePolicy], PluginLlmRouteCapability]
     ] = None,
+    active_route_loader: Optional[Callable[[], tuple[str, str]]] = None,
 ) -> PluginLlm:
     """Construct a :class:`PluginLlm` with an injected policy and caller.
 
@@ -1248,6 +1568,7 @@ def make_plugin_llm_for_test(
         sync_caller=sync_caller,
         async_caller=async_caller,
         route_probe=route_probe,
+        active_route_loader=active_route_loader,
     )
 
 
@@ -1259,6 +1580,12 @@ __all__ = [
     "PluginLlmUsage",
     "PluginLlmCompleteResult",
     "PluginLlmStructuredResult",
+    "PluginLlmActiveRouteCapability",
+    "PluginLlmDispatchReceipt",
+    "PluginLlmRouteCapability",
+    "PluginLlmRoutePolicy",
+    "PluginLlmRouteUnsupportedError",
     "PluginLlmTrustError",
+    "plugin_llm_payload_hash",
     "make_plugin_llm_for_test",
 ]

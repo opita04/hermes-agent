@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import FrozenInstanceError
 
 import pytest
@@ -77,7 +78,7 @@ def test_tool_arguments_cannot_spoof_attestation_and_slash_dispatch_propagates_t
     seen = []
 
     def tool(args, **kwargs):
-        seen.append((args, kwargs["invocation_attestation"]))
+        seen.append((args, kwargs))
         return "ok"
 
     ctx.register_tool("attested_tool", "attested", {"name": "attested_tool", "parameters": {}}, tool)
@@ -91,11 +92,32 @@ def test_tool_arguments_cannot_spoof_attestation_and_slash_dispatch_propagates_t
     att = new_local_attestation(surface="desktop", session_id="desktop-sid", profile=ctx.profile_name)
     with invocation_attestation_scope(att):
         assert ctx._manager._plugin_commands["go"]["handler"]("payload") == "ok"
+        assert ctx.dispatch_tool(
+            "attested_tool", {"value": "direct"},
+            invocation_attestation="spoof", _hermes_invocation_attestation="spoof",
+        ) == "ok"
 
-    args, received = seen[0]
+    assert len(seen) == 2
+    args, kwargs = seen[0]
     assert "invocation_attestation" not in args
     assert "host_invocation_attestation" not in args
-    assert received is att
+    assert kwargs["invocation_attestation"] is att
+    for _, call_kwargs in seen:
+        assert "_hermes_invocation_attestation" not in call_kwargs
+
+
+def test_task_id_cannot_borrow_attestation_across_execution_contexts():
+    att = new_local_attestation(surface="gateway", session_id="shared", profile="default")
+    seen = []
+
+    with invocation_attestation_scope(att):
+        thread = threading.Thread(target=lambda: seen.append(current_invocation_attestation()))
+        thread.start()
+        thread.join()
+
+    assert seen == [None]
+    with pytest.raises(TypeError):
+        current_invocation_attestation(task_id="shared")  # type: ignore[call-arg]
 
 
 @pytest.mark.asyncio

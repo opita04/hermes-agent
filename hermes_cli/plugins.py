@@ -54,8 +54,13 @@ from hermes_cli.middleware import OBSERVER_SCHEMA_VERSION, VALID_MIDDLEWARE
 
 
 _ATTESTATION_ARGUMENT_KEYS = frozenset({
+    "attestation",
+    "host_attestation",
     "invocation_attestation",
     "host_invocation_attestation",
+    "invocation_provenance",
+    "host_invocation_provenance",
+    "_host_invocation_attestation",
     "_hermes_invocation_attestation",
 })
 
@@ -414,6 +419,36 @@ class PluginContext:
 
         return current_invocation_attestation()
 
+    def request_plugin_approval(self, proposal: Any) -> Any:
+        """Request explicit approval through the host-injected trusted broker."""
+        from hermes_cli.plugin_approval import PluginApprovalProposal
+
+        broker = self._manager._plugin_approval_broker
+        attestation = self.invocation_attestation
+        if broker is None:
+            raise PermissionError("no trusted plugin approval broker is available")
+        if attestation is None:
+            raise PermissionError("plugin approval requires host invocation provenance")
+        plugin_id = self.manifest.key or self.manifest.name
+        if not isinstance(proposal, PluginApprovalProposal) or proposal.plugin_id != plugin_id:
+            raise PermissionError("plugin approval proposal identity mismatch")
+        return broker.request(proposal, attestation)
+
+    async def arequest_plugin_approval(self, proposal: Any) -> Any:
+        """Async sibling of :meth:`request_plugin_approval`."""
+        from hermes_cli.plugin_approval import PluginApprovalProposal
+
+        broker = self._manager._plugin_approval_broker
+        attestation = self.invocation_attestation
+        if broker is None:
+            raise PermissionError("no trusted plugin approval broker is available")
+        if attestation is None:
+            raise PermissionError("plugin approval requires host invocation provenance")
+        plugin_id = self.manifest.key or self.manifest.name
+        if not isinstance(proposal, PluginApprovalProposal) or proposal.plugin_id != plugin_id:
+            raise PermissionError("plugin approval proposal identity mismatch")
+        return await broker.arequest(proposal, attestation)
+
     # -- tool registration --------------------------------------------------
 
     def register_tool(
@@ -465,12 +500,14 @@ class PluginContext:
                 key: value for key, value in (args or {}).items()
                 if key not in _ATTESTATION_ARGUMENT_KEYS
             }
-            attestation = current_invocation_attestation(
-                task_id=str(kwargs.get("task_id") or "") or None
-            )
+            clean_kwargs = {
+                key: value for key, value in kwargs.items()
+                if key not in _ATTESTATION_ARGUMENT_KEYS
+            }
+            attestation = current_invocation_attestation()
             if _handler_accepts_attestation(original_handler):
-                kwargs["invocation_attestation"] = attestation
-            return original_handler(clean_args, **kwargs)
+                clean_kwargs["invocation_attestation"] = attestation
+            return original_handler(clean_args, **clean_kwargs)
 
         registry.register(
             name=name,
@@ -623,8 +660,12 @@ class PluginContext:
             def command_handler(raw_args: str, *args: Any, **kwargs: Any) -> Any:
                 from hermes_cli.invocation_attestation import current_invocation_attestation
 
-                kwargs["invocation_attestation"] = current_invocation_attestation()
-                return handler(raw_args, *args, **kwargs)
+                clean_kwargs = {
+                    key: value for key, value in kwargs.items()
+                    if key not in _ATTESTATION_ARGUMENT_KEYS
+                }
+                clean_kwargs["invocation_attestation"] = current_invocation_attestation()
+                return handler(raw_args, *args, **clean_kwargs)
 
         self._manager._plugin_commands[clean] = {
             "handler": command_handler,
@@ -1302,7 +1343,7 @@ class PluginContext:
 class PluginManager:
     """Central manager that discovers, loads, and invokes plugins."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, plugin_approval_broker: Any = None) -> None:
         self._plugins: Dict[str, LoadedPlugin] = {}
         self._hooks: Dict[str, List[Callable]] = {}
         self._middleware: Dict[str, List[Callable]] = {}
@@ -1313,6 +1354,8 @@ class PluginManager:
         self._plugin_commands: Dict[str, dict] = {}  # Slash commands registered by plugins
         self._discovered: bool = False
         self._cli_ref = None  # Set by CLI after plugin discovery
+        # Explicit trusted host/UI seam. Plugin proposals never mint approval.
+        self._plugin_approval_broker = plugin_approval_broker
         # Plugin skill registry: qualified name → metadata dict.
         self._plugin_skills: Dict[str, Dict[str, Any]] = {}
         # Plugin-registered auxiliary tasks: key → {key, display_name,
