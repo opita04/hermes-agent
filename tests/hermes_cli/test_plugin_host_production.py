@@ -20,10 +20,10 @@ from hermes_cli.plugin_approval import (
     PluginApprovalProposal,
 )
 from hermes_cli.plugin_evidence import (
-    EvidenceAdapterRegistration,
     HostPluginEvidenceReplayBroker,
     PluginEvidenceReplayError,
     PluginEvidenceReplayRequest,
+    UrlEvidenceRequest,
 )
 from hermes_cli.plugin_host import create_production_plugin_manager
 from hermes_cli.plugins import PluginContext, PluginManifest
@@ -203,33 +203,17 @@ def test_production_missing_evidence_adapter_fails_before_any_call(tmp_path):
         provider_calls.append(request)
         raise AssertionError("unrelated provider adapter must not be called")
 
-    registration = EvidenceAdapterRegistration(
-        kind="url",
-        registration_id="host:url:v1",
-        digest="sha256:host-url-v1",
-        owner_uid=os.getuid(),
-        sandbox_profile="evidence-ro",
-        sandbox_attestation="sandbox:host-ro-v1",
-        max_bytes=1024,
-        max_seconds=2,
-    )
     manager = create_production_plugin_manager(
-        evidence_adapters=((registration, provider_adapter),)
+        evidence_adapters=()
     )
     ctx = _context(manager)
     attestation = new_local_attestation(
         surface="cli", session_id="session", profile="default"
     )
     request = PluginEvidenceReplayRequest(
-        approved_roots=(str(tmp_path),),
-        repositories=(),
-        issue_repository_ids=(),
-        registered_tool_ids=(),
-        https_origins=(),
+        operations=(UrlEvidenceRequest(url="https://example.test/evidence"),),
         max_bytes=128,
         max_seconds=1,
-        max_operations=1,
-        required_kinds=("file_span",),
     )
 
     with invocation_attestation_scope(attestation), pytest.raises(
