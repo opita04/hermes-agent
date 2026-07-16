@@ -175,6 +175,10 @@ def _event_from_wire(
         # The value is passed out-of-band by _handle_frame, never read from raw.
         delivered_via_upstream_relay=delivered_via_authenticated_relay,
     )
+    if delivered_via_authenticated_relay:
+        from hermes_cli.invocation_attestation import _stamp_authenticated_relay_ingress
+
+        _stamp_authenticated_relay_ingress(source)
     try:
         msg_type = MessageType(raw.get("message_type", "text"))
     except ValueError:

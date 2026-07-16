@@ -46,6 +46,16 @@ _current: ContextVar[HostInvocationAttestation | None] = ContextVar(
 _operator_approval_callback: ContextVar[object | None] = ContextVar(
     "hermes_operator_approval_callback", default=None
 )
+_operator_decision_service: ContextVar[object | None] = ContextVar(
+    "hermes_operator_decision_service", default=None
+)
+_AUTHENTICATED_RELAY_INGRESS_SEAL = object()
+
+
+def _is_authenticated_relay_ingress(source: object) -> bool:
+    return getattr(source, "delivered_via_upstream_relay", False) is True and getattr(
+        source, "_authenticated_relay_ingress_seal", None
+    ) is _AUTHENTICATED_RELAY_INGRESS_SEAL
 
 
 
@@ -113,13 +123,13 @@ def gateway_transport_attestation(
     platform = str(getattr(platform_obj, "value", platform_obj) or "gateway")
     account_id = str(getattr(source, "user_id", None) or "").strip()
     chat_id = str(getattr(source, "chat_id", None) or "")
-    relay_authenticated = getattr(
-        source, "delivered_via_upstream_relay", False
-    ) is True
+    thread_id = str(getattr(source, "thread_id", None) or "")
+    relay_authenticated = _is_authenticated_relay_ingress(source)
     metadata = {
         "platform": platform,
         "account_id": account_id,
         "chat_id": chat_id,
+        "thread_id": thread_id,
         "relay_transport_authenticated": (
             "true" if relay_authenticated else "false"
         ),
@@ -148,6 +158,16 @@ def gateway_transport_attestation(
     )
 
 
+def _stamp_authenticated_relay_ingress(source: object) -> None:
+    """Stamp a source created by the credentialed relay transport.
+
+    This host-internal object identity is never serialized. A direct adapter or
+    caller that merely sets ``delivered_via_upstream_relay=True`` therefore does
+    not acquire plugin-approval authority.
+    """
+    setattr(source, "_authenticated_relay_ingress_seal", _AUTHENTICATED_RELAY_INGRESS_SEAL)
+
+
 def current_invocation_attestation() -> HostInvocationAttestation | None:
     """Read directly propagated provenance from the current execution context."""
     return _current.get()
@@ -163,9 +183,16 @@ def current_operator_approval_callback() -> object | None:
     return _operator_approval_callback.get()
 
 
+def current_operator_decision_service() -> object | None:
+    """Return the host-injected exact decision service for this invocation."""
+    return _operator_decision_service.get()
+
+
 @contextmanager
 def invocation_attestation_scope(
     value: HostInvocationAttestation,
+    *,
+    operator_decision_service: object | None = None,
 ) -> Iterator[HostInvocationAttestation]:
     """Bind provenance to this execution context for direct propagation."""
     try:
@@ -178,9 +205,13 @@ def invocation_attestation_scope(
     callback_token: Token[object | None] = _operator_approval_callback.set(
         approval_callback
     )
+    service_token: Token[object | None] = _operator_decision_service.set(
+        operator_decision_service
+    )
     try:
         yield value
     finally:
+        _operator_decision_service.reset(service_token)
         _operator_approval_callback.reset(callback_token)
         _current.reset(token)
 
@@ -189,6 +220,7 @@ __all__ = [
     "HostInvocationAttestation",
     "current_invocation_attestation",
     "current_operator_approval_callback",
+    "current_operator_decision_service",
     "gateway_transport_attestation",
     "invocation_attestation_scope",
     "new_local_attestation",

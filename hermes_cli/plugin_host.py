@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 from hermes_cli.invocation_attestation import HostInvocationAttestation
 from hermes_cli.plugin_approval import (
@@ -28,7 +28,8 @@ if TYPE_CHECKING:
 
 
 OperatorDecisionService = Callable[
-    [PluginApprovalProposal, HostInvocationAttestation], PluginApprovalDecision
+    [PluginApprovalProposal, HostInvocationAttestation],
+    PluginApprovalDecision | Awaitable[PluginApprovalDecision],
 ]
 EvidenceAdapterBinding = tuple[EvidenceAdapterRegistration, EvidenceReplayAdapter]
 
@@ -58,7 +59,7 @@ def _approval_display(proposal: PluginApprovalProposal) -> tuple[str, str]:
 def request_operator_plugin_decision(
     proposal: PluginApprovalProposal,
     attestation: HostInvocationAttestation,
-) -> PluginApprovalDecision:
+) -> PluginApprovalDecision | Awaitable[PluginApprovalDecision]:
     """Use Hermes' explicit operator-decision channel, never ambient stdin.
 
     The decision service accepts only authenticated ingress and identifies the
@@ -73,14 +74,23 @@ def request_operator_plugin_decision(
             reason="authenticated host invocation provenance is required",
         )
     if (
+        attestation.authentication_method == "authenticated_upstream_relay"
+        and attestation.assurance == "upstream_owner_binding"
+    ):
+        from hermes_cli.invocation_attestation import current_operator_decision_service
+
+        service = current_operator_decision_service()
+        if callable(service):
+            return service(proposal, attestation)
+        return PluginApprovalDecision(
+            approved=False,
+            approver_subject="",
+            reason="authenticated relay decision channel is unavailable",
+        )
+    if (
         attestation.authentication_method != "local_os_uid"
         or attestation.assurance != "local_process_user"
     ):
-        # The gateway approval queue currently returns a choice but not an
-        # authenticated resolver identity. Calling that user the invoking
-        # principal would fabricate an approver. Keep remote approval
-        # unavailable until its decision result carries trusted resolver
-        # metadata.
         return PluginApprovalDecision(
             approved=False,
             approver_subject="",

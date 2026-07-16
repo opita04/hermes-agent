@@ -11,21 +11,31 @@ callbacks, supply invocation provenance, or mint a capability.
   scope. A visible operator choice is required. The dedicated path does not read
   or update yolo, smart-approval, session, permanent, or cron auto-approval
   state.
-Scripts, cron, daemon threads, gateway invocations, and other noninteractive
-callers have no production approval surface and fail closed. Although the
-queue captures an explicit choice, it does not return authenticated resolver
-identity; the broker therefore does not label the invoker as the approver. The
-current CLI/Desktop channel authenticates only the invoking local OS identity.
+- **Authenticated upstream relay gateway turns:** the host sends a
+  challenge-bearing prompt through the same relay adapter, platform, chat, and
+  thread. Only a later update stamped by the authenticated relay transport and
+  matching the same principal, Hermes session, channel, and high-entropy
+  challenge can resolve it.
+
+Scripts, cron, daemon threads, direct platform adapters, and other
+noninteractive callers have no production approval surface and fail closed.
+The legacy dangerous-command queue is not authority for plugin capabilities:
+plain `/approve`, buttons, global/FIFO decisions, cached/session/permanent
+choices, YOLO, smart approval, cron policy, model text, and plugin kwargs are
+ignored by the relay capability path. The current CLI/Desktop channel
+authenticates the invoking local OS identity.
 Consequently a proposal requiring a distinct second approver is unavailable
 rather than being assigned a fabricated identity. A host may inject a stronger
 decision service through `create_production_plugin_manager()` when that service
 authenticates the actual resolver.
 
-An authenticated gateway attestation does **not** make gateway approval
-available: B2 gateway runs remain fail-closed. The demonstrated operational
-approval surface is the interactive CLI, including the Hermes Desktop terminal.
-Plugin arguments and later thread-local callback changes cannot replace the
-host-snapshotted decision channel for an in-flight invocation.
+Direct Telegram, Discord, Slack, Matrix, webhook, and other adapter runs remain
+fail-closed even when their ordinary authorization policy admits the user.
+Gateway plugin approval is supported only on the credentialed upstream relay,
+because that is the only gateway ingress currently carrying a host-stamped
+authentication contract. Plugin arguments and later thread-local callback
+changes cannot replace the task-local decision service for an in-flight
+invocation.
 
 ## Gateway invocation identity
 
@@ -41,6 +51,13 @@ binds:
 - surface: `gateway`;
 - authentication method: `authenticated_upstream_relay`;
 - assurance: `upstream_owner_binding`.
+
+The approval request additionally binds the observed platform/chat/thread, the
+persisted Hermes session ID, host invocation request ID, plugin ID, operation
+hash, and a SHA-256 digest of the complete canonical proposal. The challenge
+expires and is consumed atomically. Cancellation and prompt failure fail closed.
+Audit events retain decision provenance and digests (including a digest of the
+challenge), never the one-use challenge itself.
 
 A direct platform user ID, chat ID, plugin argument, persisted mapping, or
 surface name is not authentication evidence. Direct Telegram, Discord, Slack,

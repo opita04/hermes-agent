@@ -3154,6 +3154,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Track pending exec approvals per session
         # Key: session_key, Value: {"command": str, "pattern_key": str, ...}
         self._pending_approvals: Dict[str, Dict[str, Any]] = {}
+        # Exact, authenticated plugin-capability decisions are intentionally
+        # separate from the global dangerous-command approval queue.
+        from hermes_cli.gateway_plugin_approval import GatewayPluginApprovalCoordinator
+
+        self._plugin_approval_coordinator = GatewayPluginApprovalCoordinator()
 
         # Track platforms that failed to connect for background reconnection.
         # Key: Platform enum, Value: {"config": platform_config, "attempts": int, "next_retry": float}
@@ -9254,6 +9259,29 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             logger.debug("reset_session_vars failed at handler entry", exc_info=True)
 
+        # Approval protocol updates are consumed before plugin hooks, model
+        # dispatch, and busy-session steering. The coordinator independently
+        # requires the transport-only authenticated relay marker and exact
+        # principal/channel/thread/session/challenge bindings; protocol-shaped
+        # spoof/replay attempts are swallowed and make zero provider calls.
+        if not bool(getattr(event, "internal", False)):
+            try:
+                _approval_key = self._session_key_for_source(source)
+                _approval_entry = self.session_store._entries.get(_approval_key)
+                _approval_session_id = (
+                    _approval_entry.session_id if _approval_entry is not None else _approval_key
+                )
+                if self._plugin_approval_coordinator.resolve_authenticated_update(
+                    event, session_id=_approval_session_id
+                ):
+                    return ""
+            except Exception:
+                logger.warning("Plugin approval update routing failed closed", exc_info=True)
+                if str(getattr(event, "text", "") or "").strip().split(maxsplit=1)[
+                    :1
+                ] == ["/plugin-approval"]:
+                    return ""
+
         if (
             getattr(self, "_startup_restore_in_progress", False)
             and not getattr(event, "internal", False)
@@ -10468,14 +10496,47 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
                     _attestation = gateway_transport_attestation(
                         source=source,
-                        session_id=_quick_key or "",
+                        session_id=(
+                            self.session_store._entries[_quick_key].session_id
+                            if _quick_key in self.session_store._entries
+                            else (_quick_key or "")
+                        ),
                         profile=getattr(source, "profile", None)
                         or get_active_profile_name() or "default",
                     )
-                    with invocation_attestation_scope(_attestation):
-                        result = plugin_handler(user_args)
-                        if asyncio.iscoroutine(result):
-                            result = await result
+                    from hermes_cli.gateway_plugin_approval import GatewayPluginDecisionService
+
+                    _plugin_adapter = self._adapter_for_source(source)
+                    _plugin_loop = asyncio.get_running_loop()
+
+                    async def _send_plugin_prompt(prompt: str) -> None:
+                        if _plugin_adapter is None:
+                            raise RuntimeError("gateway adapter unavailable")
+                        result = await _plugin_adapter.send(
+                            source.chat_id,
+                            prompt,
+                            metadata=self._thread_metadata_for_source(
+                                source, self._reply_anchor_for_event(event)
+                            ),
+                        )
+                        if getattr(result, "success", True) is False:
+                            raise RuntimeError("gateway approval prompt delivery failed")
+
+                    _decision_service = GatewayPluginDecisionService(
+                        self._plugin_approval_coordinator,
+                        loop=_plugin_loop,
+                        send_prompt=_send_plugin_prompt,
+                    )
+                    with invocation_attestation_scope(
+                        _attestation, operator_decision_service=_decision_service
+                    ):
+                        if inspect.iscoroutinefunction(plugin_handler):
+                            result = await plugin_handler(user_args)
+                        else:
+                            # A synchronous plugin may block waiting for the
+                            # authenticated follow-up. Run it off-loop; to_thread
+                            # propagates the task-local attestation/service.
+                            result = await asyncio.to_thread(plugin_handler, user_args)
                     return str(result) if result else None
             except Exception as e:
                 logger.warning("Plugin command dispatch failed: %s", e)
@@ -19740,7 +19801,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     profile=getattr(source, "profile", None)
                     or get_active_profile_name() or "default",
                 )
-                with invocation_attestation_scope(_turn_attestation):
+                from hermes_cli.gateway_plugin_approval import GatewayPluginDecisionService
+
+                async def _send_plugin_prompt(prompt: str) -> None:
+                    if _status_adapter is None:
+                        raise RuntimeError("gateway adapter unavailable")
+                    result = await _status_adapter.send(
+                        _status_chat_id,
+                        prompt,
+                        metadata=_status_thread_metadata,
+                    )
+                    if getattr(result, "success", True) is False:
+                        raise RuntimeError("gateway approval prompt delivery failed")
+
+                _decision_service = GatewayPluginDecisionService(
+                    self._plugin_approval_coordinator,
+                    loop=_loop_for_step,
+                    send_prompt=_send_plugin_prompt,
+                )
+                with invocation_attestation_scope(
+                    _turn_attestation, operator_decision_service=_decision_service
+                ):
                     result = agent.run_conversation(
                         _api_run_message, **_conversation_kwargs
                     )

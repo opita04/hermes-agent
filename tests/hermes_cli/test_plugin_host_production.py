@@ -6,6 +6,7 @@ import threading
 import pytest
 
 from gateway.config import Platform
+from gateway.relay.ws_transport import _event_from_wire
 from gateway.session import SessionSource
 from hermes_cli import plugins as plugins_mod
 from hermes_cli.invocation_attestation import (
@@ -153,12 +154,17 @@ def test_production_approval_is_task_local_and_cannot_be_borrowed():
 
 
 def test_gateway_transport_attests_only_host_stamped_relay_metadata():
-    trusted = SessionSource(
-        platform=Platform.DISCORD,
-        chat_id="chat",
-        user_id="account-7",
-        delivered_via_upstream_relay=True,
-    )
+    trusted = _event_from_wire(
+        {
+            "text": "invoke",
+            "source": {
+                "platform": "discord",
+                "chat_id": "chat",
+                "user_id": "account-7",
+            },
+        },
+        delivered_via_authenticated_relay=True,
+    ).source
     attestation = gateway_transport_attestation(
         source=trusted, session_id="session", profile="work"
     )
@@ -168,6 +174,18 @@ def test_gateway_transport_attests_only_host_stamped_relay_metadata():
     assert attestation.session_id == "session"
     assert attestation.surface == "gateway"
     assert "delivered_via_upstream_relay" not in trusted.to_dict()
+
+    # A direct adapter/caller cannot gain authority by constructing the public
+    # boolean marker; only the authenticated relay ingress stamps the host seal.
+    direct_marker = SessionSource(
+        platform=Platform.DISCORD,
+        chat_id="chat",
+        user_id="account-7",
+        delivered_via_upstream_relay=True,
+    )
+    assert gateway_transport_attestation(
+        source=direct_marker, session_id="session", profile="work"
+    ).authenticated is False
 
     direct = SessionSource(
         platform=Platform.DISCORD,
@@ -191,7 +209,7 @@ def test_gateway_transport_attests_only_host_stamped_relay_metadata():
 
     manager = create_production_plugin_manager()
     with invocation_attestation_scope(attestation), pytest.raises(
-        PluginApprovalError, match="operator decision identity is unavailable"
+        PluginApprovalError, match="authenticated relay decision channel is unavailable"
     ):
         _context(manager).request_plugin_approval(_proposal())
 
