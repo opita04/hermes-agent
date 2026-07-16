@@ -89,6 +89,7 @@ def _request(tmp_path, kinds=("file_span",), **changes):
     values = dict(
         approved_roots=(str(tmp_path),),
         repositories=(EvidenceRepository(repository_id="repo", root=str(tmp_path)),),
+        issue_repository_ids=("repo",),
         registered_tool_ids=("tests:unit", "command:status"),
         https_origins=("https://issues.example.test",),
         max_bytes=1024,
@@ -299,6 +300,59 @@ def test_typed_replays_allow_exact_resources_and_batch_bounds(tmp_path):
     assert all(len(callbacks[kind].calls) == 1 for kind in kinds)
 
 
+def test_issue_replay_uses_exact_remote_authority_without_local_repository(tmp_path):
+    callback = FakeAdapter("issue")
+    cap, attestation, _, _, _ = _cap(
+        tmp_path,
+        ("issue",),
+        policy_changes={
+            "approved_roots": (),
+            "repositories": (),
+            "issue_repository_ids": (" owner/repo ", "another/repo", "owner/repo"),
+            "max_operations": 3,
+        },
+        adapters={"issue": callback},
+    )
+    assert cap.repositories == ()
+    assert cap.issue_repository_ids == ("another/repo", "owner/repo")
+
+    with invocation_attestation_scope(attestation):
+        assert cap.replay_issue(
+            IssueEvidenceRequest(
+                origin="https://ISSUES.example.test:443/",
+                repository_id="owner/repo",
+                issue_id="42",
+            )
+        ).content
+        for request in (
+            IssueEvidenceRequest(
+                origin="https://evil.example.test",
+                repository_id="owner/repo",
+                issue_id="42",
+            ),
+            IssueEvidenceRequest(
+                origin="https://issues.example.test",
+                repository_id="owner/other",
+                issue_id="42",
+            ),
+            IssueEvidenceRequest(
+                origin="https://issues.example.test",
+                repository_id=" repo ",
+                issue_id="42",
+            ),
+        ):
+            with pytest.raises(PluginEvidenceReplayError, match="issue source"):
+                cap.replay_issue(request)
+    assert len(callback.calls) == 1
+    assert cap.operations_used == 1
+
+
+@pytest.mark.parametrize("value", [("",), ("   ",), ("ok", 1)])
+def test_issue_repository_ids_reject_invalid_values(tmp_path, value):
+    with pytest.raises((TypeError, ValueError), match="issue repository ID"):
+        _request(tmp_path, issue_repository_ids=value)
+
+
 def test_tool_substitution_unapproved_origin_and_git_revision_fail_with_zero_callback(
     tmp_path,
 ):
@@ -352,6 +406,7 @@ def test_request_has_no_host_owned_or_callback_fields_and_plan_is_sealed(tmp_pat
     assert set(request.__dataclass_fields__) == {
         "approved_roots",
         "repositories",
+        "issue_repository_ids",
         "registered_tool_ids",
         "https_origins",
         "required_kinds",
@@ -376,6 +431,7 @@ def test_request_has_no_host_owned_or_callback_fields_and_plan_is_sealed(tmp_pat
             authority_hash="a",
             budget_hash="b",
             egress=(),
+            issue_repository_ids=(),
             issued_at=0,
             expires_at=1,
         )
@@ -388,6 +444,34 @@ def test_forged_policy_and_object_level_plan_mutation_are_rejected(tmp_path):
         host.issue(approval, object(), attestation, plugin_id="safe-plugin")  # type: ignore[arg-type]
     object.__setattr__(plan, "expires_at", plan.expires_at + 10_000)
     with pytest.raises(PluginEvidenceReplayError, match="seal or broker"):
+        host.issue(approval, plan, attestation, plugin_id="safe-plugin")
+    assert not approval.consumed
+    assert callback.calls == []
+
+
+def test_issue_repository_plan_mutation_and_policy_drift_are_rejected(tmp_path):
+    host, attestation, plan, callback = _planned(tmp_path, kinds=("issue",))
+    changed_plan = host.plan(
+        _request(tmp_path, ("issue",), issue_repository_ids=("other/repo",)),
+        attestation,
+        "safe-plugin",
+    )
+    assert plan.issue_repository_ids == ("repo",)
+    assert changed_plan.issue_repository_ids == ("other/repo",)
+    assert changed_plan.authority_hash != plan.authority_hash
+
+    approval = _approval(plan, attestation)
+    object.__setattr__(plan, "issue_repository_ids", ("substituted/repo",))
+    with pytest.raises(PluginEvidenceReplayError, match="seal or broker"):
+        host.issue(approval, plan, attestation, plugin_id="safe-plugin")
+    assert not approval.consumed
+    assert callback.calls == []
+
+    host, attestation, plan, callback = _planned(tmp_path, kinds=("issue",))
+    approval = _approval(plan, attestation)
+    state = host._plans[plan.plan_id]
+    object.__setattr__(state.policy, "issue_repository_ids", ("substituted/repo",))
+    with pytest.raises(PluginEvidenceReplayError, match="bindings"):
         host.issue(approval, plan, attestation, plugin_id="safe-plugin")
     assert not approval.consumed
     assert callback.calls == []

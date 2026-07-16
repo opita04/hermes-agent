@@ -54,6 +54,12 @@ def _nonempty(value: str, name: str) -> str:
     return value.strip()
 
 
+def _repository_ids(values: tuple[str, ...], name: str) -> tuple[str, ...]:
+    if not isinstance(values, tuple):
+        raise TypeError(f"{name} must be an immutable tuple")
+    return tuple(sorted({_nonempty(value, name) for value in values}))
+
+
 def _origin(value: str) -> str:
     value = _nonempty(value, "HTTPS origin")
     parsed = urlsplit(value)
@@ -143,6 +149,7 @@ class PluginEvidenceReplayRequest:
 
     approved_roots: tuple[str, ...] = ()
     repositories: tuple[EvidenceRepository, ...] = ()
+    issue_repository_ids: tuple[str, ...] = ()
     registered_tool_ids: tuple[str, ...] = ()
     https_origins: tuple[str, ...] = ()
     required_kinds: tuple[EvidenceKind, ...]
@@ -168,6 +175,9 @@ class PluginEvidenceReplayRequest:
         repos = tuple(sorted(self.repositories, key=lambda item: item.repository_id))
         if len({item.repository_id for item in repos}) != len(repos):
             raise ValueError("repository IDs must be unique")
+        issue_repository_ids = _repository_ids(
+            self.issue_repository_ids, "issue repository ID"
+        )
         tools = tuple(
             sorted({
                 _nonempty(item, "registered tool ID")
@@ -194,6 +204,7 @@ class PluginEvidenceReplayRequest:
         kinds = tuple(sorted(set(self.required_kinds)))
         object.__setattr__(self, "approved_roots", roots)
         object.__setattr__(self, "repositories", repos)
+        object.__setattr__(self, "issue_repository_ids", issue_repository_ids)
         object.__setattr__(self, "registered_tool_ids", tools)
         object.__setattr__(self, "https_origins", origins)
         object.__setattr__(self, "required_kinds", kinds)
@@ -206,6 +217,7 @@ class _PluginEvidenceReplayPolicy:
 
     approved_roots: tuple[str, ...] = ()
     repositories: tuple[EvidenceRepository, ...] = ()
+    issue_repository_ids: tuple[str, ...] = ()
     registered_tool_ids: tuple[str, ...] = ()
     https_origins: tuple[str, ...] = ()
     owner_uid: int
@@ -233,9 +245,14 @@ class _PluginEvidenceReplayPolicy:
                 for p in self.approved_roots
             })
         )
+        if any(not isinstance(item, EvidenceRepository) for item in self.repositories):
+            raise TypeError("repositories must contain typed evidence repositories")
         repos = tuple(sorted(self.repositories, key=lambda item: item.repository_id))
         if len({item.repository_id for item in repos}) != len(repos):
             raise ValueError("repository IDs must be unique")
+        issue_repository_ids = _repository_ids(
+            self.issue_repository_ids, "issue repository ID"
+        )
         tools = tuple(
             sorted({
                 _nonempty(item, "registered tool ID")
@@ -250,6 +267,7 @@ class _PluginEvidenceReplayPolicy:
         sandbox_attestation = _nonempty(self.sandbox_attestation, "sandbox_attestation")
         object.__setattr__(self, "approved_roots", roots)
         object.__setattr__(self, "repositories", repos)
+        object.__setattr__(self, "issue_repository_ids", issue_repository_ids)
         object.__setattr__(self, "registered_tool_ids", tools)
         object.__setattr__(self, "https_origins", origins)
         object.__setattr__(self, "adapters", adapters)
@@ -258,6 +276,7 @@ class _PluginEvidenceReplayPolicy:
         authority = {
             "roots": roots,
             "repositories": [(item.repository_id, item.root) for item in repos],
+            "issue_repository_ids": issue_repository_ids,
             "tools": tools,
             "origins": origins,
             "uid": self.owner_uid,
@@ -290,6 +309,7 @@ class PluginEvidenceReplayPlan:
         "authority_hash",
         "budget_hash",
         "egress",
+        "issue_repository_ids",
         "issued_at",
         "expires_at",
         "_seal",
@@ -306,6 +326,7 @@ class PluginEvidenceReplayPlan:
         authority_hash: str,
         budget_hash: str,
         egress: tuple[str, ...],
+        issue_repository_ids: tuple[str, ...],
         issued_at: float,
         expires_at: float,
     ) -> None:
@@ -323,6 +344,7 @@ class PluginEvidenceReplayPlan:
         self.authority_hash = authority_hash
         self.budget_hash = budget_hash
         self.egress = egress
+        self.issue_repository_ids = issue_repository_ids
         self.issued_at = issued_at
         self.expires_at = expires_at
         self._seal = _PLAN_SEAL
@@ -502,6 +524,7 @@ class PluginEvidenceReplayCapability:
         "profile",
         "approved_roots",
         "repositories",
+        "issue_repository_ids",
         "registered_tool_ids",
         "https_origins",
         "owner_uid",
@@ -548,6 +571,7 @@ class PluginEvidenceReplayCapability:
         self.profile = approval.profile
         self.approved_roots = policy.approved_roots
         self.repositories = policy.repositories
+        self.issue_repository_ids = policy.issue_repository_ids
         self.registered_tool_ids = policy.registered_tool_ids
         self.https_origins = policy.https_origins
         self.owner_uid = policy.owner_uid
@@ -760,7 +784,6 @@ class PluginEvidenceReplayCapability:
         return self._invoke("url", request)
 
     def replay_issue(self, request: IssueEvidenceRequest) -> EvidenceReplayResult:
-        repository_ids = {repo.repository_id for repo in self.repositories}
         try:
             origin = (
                 _origin(request.origin)
@@ -772,7 +795,8 @@ class PluginEvidenceReplayCapability:
         if (
             not isinstance(request, IssueEvidenceRequest)
             or origin not in self.https_origins
-            or request.repository_id not in repository_ids
+            or request.repository_id not in self.issue_repository_ids
+            or not isinstance(request.issue_id, str)
             or not request.issue_id.strip()
         ):
             raise PluginEvidenceReplayError("issue source is not approved")
@@ -837,6 +861,7 @@ class HostPluginEvidenceReplayBroker:
             "authority_hash": plan.authority_hash,
             "budget_hash": plan.budget_hash,
             "egress": plan.egress,
+            "issue_repository_ids": plan.issue_repository_ids,
             "issued_at": plan.issued_at,
             "expires_at": plan.expires_at,
         })
@@ -923,6 +948,7 @@ class HostPluginEvidenceReplayBroker:
             policy = _PluginEvidenceReplayPolicy(
                 approved_roots=request.approved_roots,
                 repositories=request.repositories,
+                issue_repository_ids=request.issue_repository_ids,
                 registered_tool_ids=request.registered_tool_ids,
                 https_origins=request.https_origins,
                 owner_uid=uid,
@@ -948,6 +974,7 @@ class HostPluginEvidenceReplayBroker:
                 authority_hash=policy.policy_digest,
                 budget_hash=policy.budget_digest,
                 egress=policy.https_origins,
+                issue_repository_ids=policy.issue_repository_ids,
                 issued_at=now,
                 expires_at=now + self._plan_ttl_seconds,
             )
@@ -1025,6 +1052,7 @@ class HostPluginEvidenceReplayBroker:
                 plan.authority_hash != policy.policy_digest
                 or plan.budget_hash != policy.budget_digest
                 or plan.egress != policy.https_origins
+                or plan.issue_repository_ids != policy.issue_repository_ids
             ):
                 raise PluginEvidenceReplayError(
                     "evidence replay plan bindings are invalid"
