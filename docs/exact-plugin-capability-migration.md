@@ -9,17 +9,29 @@ before provider calls or evidence-adapter callbacks.
 
 `PluginLlm.lock_active_route(operation_hash)` no longer exists. Adapt B2 as follows:
 
+Strict structured plans are available only when the active route is direct OpenAI
+Chat Completions at `https://api.openai.com` and the selected model supports strict
+JSON Schema. `openai-codex`/`codex` is rejected before dispatch; it is not widened to
+another provider or transport.
+
 1. Build the final immutable `messages` payload.
 2. Call `ctx.llm.plan_locked_dispatch(...)` with exact `operation_hash`,
    `purpose_hash`, `context_hash`, `task_hash`, `run_id`, `nonce`, implementation,
-   and `max_attempts` (`1` or `2`). The host resolves and seals the exact active
-   provider/model/origin and computes `prompt_hash` and `route_hash`.
+   `max_attempts` (`1` or `2`), `json_schema=<Draft 2020-12 object schema>`, and
+   `structured_output_mode="strict_json_schema"`. The host canonicalizes and seals
+   the exact schema, resolves the active provider/model/origin, and computes
+   `prompt_hash`, `route_hash`, and `structured_schema_digest`.
 3. Build a `PluginApprovalProposal` containing the plan's exact fields:
    `plugin_id`, `operation_hash`, `purpose_hash`, `context_hash`, `prompt_hash`,
    `task_hash`, `run_id`, `nonce`, `implementation`, `route_hash`,
-   `dispatch_plan_id=plan.plan_id`, `max_attempts`, `egress=(plan.origin,)`,
+   `dispatch_plan_id=plan.plan_id`, `max_attempts`,
+   `structured_output_mode=plan.structured_output_mode`,
+   `structured_schema_digest=plan.structured_schema_digest`,
+   `egress=(plan.origin,)`,
    `evidence_authority_hash="none"`, and
-   `exact_budget_hash=plugin_llm_payload_hash({"max_attempts": plan.max_attempts})`.
+   `exact_budget_hash=plugin_llm_payload_hash({"max_attempts": plan.max_attempts,
+   "timeout_seconds": plan.timeout_seconds, "max_output_tokens":
+   plan.max_output_tokens})`.
    Set `risk` and `distinct_approver_required` from host policy; they are also exact
    approval bindings.
 4. Obtain the opaque approval only through the attested host seam:
@@ -29,14 +41,35 @@ before provider calls or evidence-adapter callbacks.
 5. Mint the bounded attempt capability with
    `capability = ctx.llm.issue_locked_dispatch(approval, plan)`. Neither an operation
    hash nor a plan alone can mint authority; this consumes both the approval and plan.
-6. Call `dispatch_locked`/`adispatch_locked` with the exact plan bindings and attempt
-   number. Attempt 1 is consumed atomically before transport. If the logical call was
-   approved for two attempts, only exact attempt 2 may follow; payload, purpose,
-   context, operation, plugin, task/run/nonce/implementation, and route cannot change.
+6. Call `dispatch_locked`/`adispatch_locked` with the exact plan bindings, attempt
+   number, `json_schema=plan.json_schema`, and
+   `structured_output_mode=plan.structured_output_mode`. Attempt 1 is consumed
+   atomically before transport. If the logical call was approved for two attempts,
+   only exact attempt 2 may follow; payload, purpose, context, operation, plugin,
+   task/run/nonce/implementation, route, mode, and schema cannot change.
 
 One approval therefore covers one logical call and at most two identical transport
 attempts. A failed validation does not consume an attempt and makes zero provider
 calls. A claimed attempt is burned even when transport fails.
+
+The direct OpenAI SDK call always receives `timeout=60`, `max_tokens=4096`, and:
+
+```python
+response_format={
+    "type": "json_schema",
+    "json_schema": {
+        "name": plan.structured_schema_name,
+        "strict": True,
+        "schema": plan.json_schema,
+    },
+}
+```
+
+The SDK client is constructed with `max_retries=0`. Successful results are locally
+parsed and validated against the sealed schema. Their `dispatch_receipt` includes
+`structured_output_mode` and `structured_schema_digest` in addition to the requested
+and actual provider/model/origin, route/capability/approval IDs, attempt count, and
+operation/task/context/prompt/result hashes.
 
 ## Exact evidence replay
 

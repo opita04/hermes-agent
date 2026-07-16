@@ -43,6 +43,8 @@ class PluginApprovalProposal:
     route_hash: str = ""
     dispatch_plan_id: str = ""
     max_attempts: int = 0
+    structured_output_mode: str = ""
+    structured_schema_digest: str = ""
 
     def __post_init__(self) -> None:
         fields = (
@@ -75,6 +77,8 @@ class PluginApprovalProposal:
             "prompt_hash",
             "route_hash",
             "dispatch_plan_id",
+            "structured_output_mode",
+            "structured_schema_digest",
         )
         for name in optional_bindings:
             value = getattr(self, name)
@@ -121,6 +125,8 @@ class PluginApprovalExpectation:
     route_hash: str = ""
     dispatch_plan_id: str = ""
     max_attempts: int = 0
+    structured_output_mode: str = ""
+    structured_schema_digest: str = ""
 
 
 _APPROVAL_SEAL = object()
@@ -155,6 +161,8 @@ class HostPluginApproval:
         "route_hash",
         "dispatch_plan_id",
         "max_attempts",
+        "structured_output_mode",
+        "structured_schema_digest",
         "issued_at",
         "expires_at",
         "_seal",
@@ -202,6 +210,8 @@ class HostPluginApproval:
         self.route_hash = proposal.route_hash
         self.dispatch_plan_id = proposal.dispatch_plan_id
         self.max_attempts = proposal.max_attempts
+        self.structured_output_mode = proposal.structured_output_mode
+        self.structured_schema_digest = proposal.structured_schema_digest
         self.issued_at = issued_at
         self.expires_at = expires_at
         self._seal = _APPROVAL_SEAL
@@ -382,6 +392,8 @@ def approval_expectation(
         route_hash=proposal.route_hash,
         dispatch_plan_id=proposal.dispatch_plan_id,
         max_attempts=proposal.max_attempts,
+        structured_output_mode=proposal.structured_output_mode,
+        structured_schema_digest=proposal.structured_schema_digest,
     )
 
 

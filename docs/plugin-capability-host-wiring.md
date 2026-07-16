@@ -37,6 +37,27 @@ authentication contract. Plugin arguments and later thread-local callback
 changes cannot replace the task-local decision service for an in-flight
 invocation.
 
+## Production strict LLM API
+
+B2 strict structured plans are supported only on a direct `openai` Chat Completions
+route to `https://api.openai.com`; `openai-codex`/`codex` is rejected before any
+provider call. There is no provider broadening or fallback.
+
+`plan_locked_dispatch(...)` requires the exact `json_schema` and
+`structured_output_mode="strict_json_schema"` in addition to the existing operation,
+purpose, context, task, run, nonce, implementation, and attempt bindings. The approval
+proposal must copy `plan.structured_output_mode` and
+`plan.structured_schema_digest`; its exact budget hash binds `max_attempts`, the fixed
+`timeout_seconds=60`, and fixed `max_output_tokens=4096`.
+
+`dispatch_locked(...)` and `adispatch_locked(...)` likewise require
+`json_schema=plan.json_schema` and
+`structured_output_mode=plan.structured_output_mode`. On success they return a
+`PluginLlmStructuredResult` whose `parsed` value has passed local Draft 2020-12
+validation. `dispatch_receipt` adds `structured_output_mode` and
+`structured_schema_digest` to the existing requested/actual route attribution,
+capability/approval/plan IDs, attempt count, and input/result hash fields.
+
 ## Gateway invocation identity
 
 An authenticated gateway attestation is created only when `SessionSource`

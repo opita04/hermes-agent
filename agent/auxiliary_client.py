@@ -757,6 +757,7 @@ class StrictAuxiliaryTransportCapability:
     runtime: str
     https_origins: Tuple[str, ...]
     supports_provider_retrieval: bool = False
+    supports_strict_json_schema: bool = False
     max_transport_attempts: int = 1
     _client: Any = field(default=None, repr=False, compare=False)
     _seal: object = field(default=None, repr=False, compare=False)
@@ -896,6 +897,7 @@ def preflight_strict_auxiliary_transport(
             model=normalized_model,
             runtime="openai_chat_completions",
             https_origins=(_STRICT_OPENAI_ORIGIN,),
+            supports_strict_json_schema=True,
             _client=client,
             _seal=_STRICT_CAPABILITY_SEAL,
         )

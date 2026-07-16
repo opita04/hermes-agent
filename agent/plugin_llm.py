@@ -163,6 +163,7 @@ class PluginLlmStructuredResult:
     parsed: Optional[Any] = None
     content_type: str = "text"
     audit: Dict[str, Any] = field(default_factory=dict)
+    dispatch_receipt: Optional["PluginLlmDispatchReceipt"] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +185,7 @@ class PluginLlmRouteCapability:
     runtime: str
     possible_recipients: tuple[str, ...] = ()
     reason: str = ""
+    supports_strict_json_schema: bool = False
     _transport_capability: Any = field(default=None, repr=False, compare=False)
 
 
@@ -210,11 +212,66 @@ class PluginLlmDispatchReceipt:
     context_hash: str
     prompt_hash: str
     result_hash: str
+    structured_output_mode: str
+    structured_schema_digest: str
 
 
 _ACTIVE_ROUTE_SEAL = object()
 _DISPATCH_PLAN_SEAL = object()
 PLUGIN_LLM_DISPATCH_IMPLEMENTATION = "host-plugin-llm-dispatch:v1"
+PLUGIN_LLM_STRUCTURED_OUTPUT_MODE = "strict_json_schema"
+PLUGIN_LLM_STRICT_TIMEOUT_SECONDS = 60.0
+PLUGIN_LLM_STRICT_MAX_OUTPUT_TOKENS = 4096
+_STRICT_OPENAI_ORIGIN = "https://api.openai.com"
+_STRICT_OPENAI_RUNTIME = "openai_chat_completions"
+
+
+def _canonical_strict_schema(schema: Any) -> tuple[str, Dict[str, Any], str]:
+    """Validate and canonicalize the exact Draft 2020-12 schema binding."""
+    try:
+        encoded = json.dumps(
+            schema,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        canonical = json.loads(encoded)
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError("strict structured output schema must be canonical JSON") from exc
+    if not isinstance(canonical, dict):
+        raise ValueError("strict structured output schema must be a JSON object")
+    dialect = canonical.get("$schema")
+    if dialect not in {None, "https://json-schema.org/draft/2020-12/schema"}:
+        raise ValueError("strict structured output schema must use Draft 2020-12")
+    try:
+        from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+    except ImportError as exc:  # pragma: no cover - guaranteed core dependency
+        raise PluginLlmRouteUnsupportedError(
+            "strict structured output requires the jsonschema validator"
+        ) from exc
+    try:
+        Draft202012Validator.check_schema(canonical)
+    except Exception as exc:
+        raise ValueError("strict structured output schema is invalid") from exc
+    if canonical.get("type") != "object":
+        raise ValueError("strict OpenAI structured output requires an object root schema")
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    return encoded, canonical, digest
+
+
+def _openai_model_supports_strict_schema(model: str) -> bool:
+    """Conservative allowlist for OpenAI Chat Completions structured outputs."""
+    normalized = str(model or "").strip().lower()
+    if normalized.startswith(("gpt-5", "gpt-4.1")):
+        return True
+    if normalized in {"gpt-4o", "gpt-4o-mini"}:
+        return True
+    if normalized.startswith("gpt-4o-mini-"):
+        return normalized.removeprefix("gpt-4o-mini-") >= "2024-07-18"
+    if normalized.startswith("gpt-4o-"):
+        return normalized.removeprefix("gpt-4o-") >= "2024-08-06"
+    return False
 
 
 class PluginLlmDispatchPlan:
@@ -224,7 +281,9 @@ class PluginLlmDispatchPlan:
         "plan_id", "plugin_id", "operation_hash", "purpose_hash", "context_hash",
         "prompt_hash", "task_hash", "run_id", "nonce", "implementation",
         "max_attempts", "requested_provider", "requested_model", "provider", "model",
-        "origin", "runtime", "route_hash", "_route", "_seal", "_owner_id",
+        "origin", "runtime", "route_hash", "structured_output_mode",
+        "structured_schema_digest", "structured_schema_name", "timeout_seconds",
+        "max_output_tokens", "_structured_schema_json", "_route", "_seal", "_owner_id",
     )
 
     def __init__(
@@ -232,6 +291,8 @@ class PluginLlmDispatchPlan:
         operation_hash: str, purpose_hash: str, context_hash: str, prompt_hash: str,
         task_hash: str, run_id: str, nonce: str, implementation: str,
         max_attempts: int, route: PluginLlmRouteCapability, provider: str, model: str,
+        structured_output_mode: str, structured_schema_json: str,
+        structured_schema_digest: str,
     ) -> None:
         if _seal is not _DISPATCH_PLAN_SEAL:
             raise TypeError("dispatch plans can only be created by PluginLlm")
@@ -256,14 +317,26 @@ class PluginLlmDispatchPlan:
         self.model = actual_model
         self.origin = origin
         self.runtime = route.runtime
+        self.structured_output_mode = structured_output_mode
+        self.structured_schema_digest = structured_schema_digest
+        self.structured_schema_name = f"plugin_response_{structured_schema_digest[:16]}"
+        self.timeout_seconds = PLUGIN_LLM_STRICT_TIMEOUT_SECONDS
+        self.max_output_tokens = PLUGIN_LLM_STRICT_MAX_OUTPUT_TOKENS
+        self._structured_schema_json = structured_schema_json
         self.route_hash = plugin_llm_payload_hash({
             "requested_provider": provider, "requested_model": model,
             "provider": actual_provider, "model": actual_model,
             "origin": origin, "runtime": route.runtime,
+            "supports_strict_json_schema": route.supports_strict_json_schema,
         })
         self._route = route
         self._seal = _DISPATCH_PLAN_SEAL
         self._owner_id = _owner_id
+
+    @property
+    def json_schema(self) -> Dict[str, Any]:
+        """Return a defensive copy of the canonical schema sealed by this plan."""
+        return json.loads(self._structured_schema_json)
 
     def __setattr__(self, name: str, value: object) -> None:
         if hasattr(self, name):
@@ -279,6 +352,8 @@ class PluginLlmActiveRouteCapability:
         "purpose_hash", "context_hash", "prompt_hash", "task_hash", "run_id", "nonce",
         "implementation", "max_attempts", "route_hash", "requested_provider",
         "requested_model", "provider", "model", "origin", "runtime", "_route",
+        "structured_output_mode", "structured_schema_digest", "structured_schema_name",
+        "timeout_seconds", "max_output_tokens", "_structured_schema_json",
         "_seal", "_lock", "_attempts_claimed",
     )
 
@@ -291,13 +366,20 @@ class PluginLlmActiveRouteCapability:
             "plan_id", "plugin_id", "operation_hash", "purpose_hash", "context_hash",
             "prompt_hash", "task_hash", "run_id", "nonce", "implementation",
             "max_attempts", "route_hash", "requested_provider", "requested_model",
-            "provider", "model", "origin", "runtime",
+            "provider", "model", "origin", "runtime", "structured_output_mode",
+            "structured_schema_digest", "structured_schema_name", "timeout_seconds",
+            "max_output_tokens", "_structured_schema_json",
         ):
             object.__setattr__(self, name, getattr(plan, name))
         self._route = plan._route
         self._seal = _ACTIVE_ROUTE_SEAL
         self._lock = threading.Lock()
         self._attempts_claimed = 0
+
+    @property
+    def json_schema(self) -> Dict[str, Any]:
+        """Return a defensive copy of the canonical approved schema."""
+        return json.loads(self._structured_schema_json)
 
     def __setattr__(self, name: str, value: object) -> None:
         if hasattr(self, name):
@@ -835,7 +917,9 @@ class PluginLlm:
                 "context_hash", "prompt_hash", "task_hash", "run_id", "nonce",
                 "implementation", "max_attempts", "requested_provider",
                 "requested_model", "provider", "model", "origin", "runtime",
-                "route_hash",
+                "route_hash", "structured_output_mode", "structured_schema_digest",
+                "structured_schema_name", "timeout_seconds", "max_output_tokens",
+                "_structured_schema_json",
             )
         })
 
@@ -855,12 +939,15 @@ class PluginLlm:
             "model": model,
             "origin": origin,
             "runtime": route.runtime,
+            "supports_strict_json_schema": route.supports_strict_json_schema,
         })
 
     def plan_locked_dispatch(
         self,
         messages: List[Dict[str, Any]],
         *,
+        json_schema: Any,
+        structured_output_mode: str,
         operation_hash: str,
         purpose_hash: str,
         context_hash: str,
@@ -891,16 +978,31 @@ class PluginLlm:
             raise ValueError(
                 "active route lock requires no fallback, vision reroute, or retrieval"
             )
+        if structured_output_mode != PLUGIN_LLM_STRUCTURED_OUTPUT_MODE:
+            raise ValueError(
+                "locked dispatch structured output mode must be strict_json_schema"
+            )
+        schema_json, _, schema_digest = _canonical_strict_schema(json_schema)
         provider, model = self._active_route()
+        if provider.strip().lower() != "openai":
+            raise PluginLlmRouteUnsupportedError(
+                "B2 strict schema dispatch supports only direct OpenAI"
+            )
+        if not _openai_model_supports_strict_schema(model):
+            raise PluginLlmRouteUnsupportedError(
+                f"OpenAI model {model!r} cannot prove strict JSON-schema support"
+            )
         policy = PluginLlmRoutePolicy(provider=provider, model=model)
         route = self.probe_route(policy)
         if (
             not route.supported
             or len(route.possible_recipients) != 1
-            or not route.possible_recipients[0].startswith("https://")
+            or route.possible_recipients[0] != _STRICT_OPENAI_ORIGIN
+            or route.runtime != _STRICT_OPENAI_RUNTIME
+            or not route.supports_strict_json_schema
         ):
             raise PluginLlmRouteUnsupportedError(
-                "active plugin LLM route cannot prove one exact HTTPS recipient: "
+                "active plugin LLM route cannot prove direct OpenAI strict schema support: "
                 + (route.reason or route.runtime)
             )
         plan = PluginLlmDispatchPlan(
@@ -919,6 +1021,9 @@ class PluginLlm:
             route=route,
             provider=provider,
             model=model,
+            structured_output_mode=structured_output_mode,
+            structured_schema_json=schema_json,
+            structured_schema_digest=schema_digest,
         )
         with self._dispatch_plan_lock:
             self._dispatch_plans[plan.plan_id] = (
@@ -958,7 +1063,11 @@ class PluginLlm:
                 operation_hash=plan.operation_hash,
                 task_hash=plan.task_hash,
                 evidence_authority_hash="none",
-                exact_budget_hash=plugin_llm_payload_hash({"max_attempts": plan.max_attempts}),
+                exact_budget_hash=plugin_llm_payload_hash({
+                    "max_attempts": plan.max_attempts,
+                    "timeout_seconds": plan.timeout_seconds,
+                    "max_output_tokens": plan.max_output_tokens,
+                }),
                 risk=approval.risk,
                 distinct_approver_required=approval.distinct_approver_required,
                 egress=(plan.origin,),
@@ -971,6 +1080,8 @@ class PluginLlm:
                 route_hash=plan.route_hash,
                 dispatch_plan_id=plan.plan_id,
                 max_attempts=plan.max_attempts,
+                structured_output_mode=plan.structured_output_mode,
+                structured_schema_digest=plan.structured_schema_digest,
             )
             try:
                 approval.consume(expectation)
@@ -995,6 +1106,8 @@ class PluginLlm:
         run_id: str,
         nonce: str,
         implementation: str,
+        json_schema: Any,
+        structured_output_mode: str,
     ) -> None:
         if (
             not isinstance(capability, PluginLlmActiveRouteCapability)
@@ -1026,6 +1139,18 @@ class PluginLlm:
             raise PluginLlmRouteUnsupportedError("locked dispatch attempt is outside approval")
         if prompt_hash != plugin_llm_payload_hash(messages):
             raise PluginLlmRouteUnsupportedError("locked dispatch prompt_hash mismatch")
+        if structured_output_mode != capability.structured_output_mode:
+            raise PluginLlmRouteUnsupportedError(
+                "locked dispatch structured output mode mismatch"
+            )
+        schema_json, _, schema_digest = _canonical_strict_schema(json_schema)
+        if (
+            schema_digest != capability.structured_schema_digest
+            or schema_json != capability._structured_schema_json
+        ):
+            raise PluginLlmRouteUnsupportedError(
+                "locked dispatch structured schema mismatch"
+            )
 
     @staticmethod
     def _locked_result(
@@ -1038,7 +1163,7 @@ class PluginLlm:
         provider: str,
         model: str,
         response: Any,
-    ) -> PluginLlmCompleteResult:
+    ) -> PluginLlmStructuredResult:
         text = _extract_text(response)
         actual_model = str(getattr(response, "model", "") or model).strip()
         rerouted = provider != capability.provider or actual_model != capability.model
@@ -1046,6 +1171,24 @@ class PluginLlm:
             raise PluginLlmRouteUnsupportedError(
                 "strict dispatch attribution did not match the locked active route"
             )
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise ValueError(
+                "Plugin LLM strict structured output was not valid JSON"
+            ) from exc
+        try:
+            from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+
+            Draft202012Validator(capability.json_schema).validate(parsed)
+        except ImportError as exc:  # pragma: no cover - guaranteed core dependency
+            raise PluginLlmRouteUnsupportedError(
+                "strict structured output requires the jsonschema validator"
+            ) from exc
+        except Exception as exc:
+            raise ValueError(
+                "Plugin LLM strict structured output did not match schema"
+            ) from exc
         receipt = PluginLlmDispatchReceipt(
             requested_provider=capability.requested_provider,
             requested_model=capability.requested_model,
@@ -1062,16 +1205,35 @@ class PluginLlm:
             context_hash=context_hash,
             prompt_hash=prompt_hash,
             result_hash=plugin_llm_payload_hash(text),
+            structured_output_mode=capability.structured_output_mode,
+            structured_schema_digest=capability.structured_schema_digest,
         )
-        return PluginLlmCompleteResult(
+        return PluginLlmStructuredResult(
             text=text,
             provider=provider,
             model=actual_model,
             agent_id="default",
             usage=_extract_usage(response),
+            parsed=parsed,
+            content_type="json",
             audit={"plugin_id": "", "route_plan": {"locked": True}},
             dispatch_receipt=receipt,
         )
+
+    @staticmethod
+    def _strict_response_format(
+        capability: PluginLlmActiveRouteCapability,
+    ) -> Dict[str, Any]:
+        return {
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": capability.structured_schema_name,
+                    "strict": True,
+                    "schema": capability.json_schema,
+                },
+            }
+        }
 
     def dispatch_locked(
         self,
@@ -1087,22 +1249,24 @@ class PluginLlm:
         run_id: str,
         nonce: str,
         implementation: str,
-        temperature: Optional[float] = None,
-        max_tokens: Optional[int] = None,
-        timeout: Optional[float] = None,
-    ) -> PluginLlmCompleteResult:
-        """Consume one exact approved attempt before any provider call."""
+        json_schema: Any,
+        structured_output_mode: str,
+    ) -> PluginLlmStructuredResult:
+        """Consume one exact approved strict-schema attempt before transport."""
         self._validate_locked_dispatch(
             capability, messages=messages, operation_hash=operation_hash,
             purpose_hash=purpose_hash, attempt=attempt, context_hash=context_hash,
             prompt_hash=prompt_hash, task_hash=task_hash, run_id=run_id, nonce=nonce,
-            implementation=implementation,
+            implementation=implementation, json_schema=json_schema,
+            structured_output_mode=structured_output_mode,
         )
         capability._claim(attempt)
         provider, model, response = self._invoke_sync(
             messages=messages, provider_override=capability.provider,
             model_override=capability.model, profile_override=None,
-            temperature=temperature, max_tokens=max_tokens, timeout=timeout,
+            temperature=None, max_tokens=capability.max_output_tokens,
+            timeout=capability.timeout_seconds,
+            extra_body=self._strict_response_format(capability),
             route_policy=PluginLlmRoutePolicy(capability.provider, capability.model),
             route_capability=capability._route,
         )
@@ -1128,22 +1292,24 @@ class PluginLlm:
         run_id: str,
         nonce: str,
         implementation: str,
-        temperature: Optional[float] = None,
-        max_tokens: Optional[int] = None,
-        timeout: Optional[float] = None,
-    ) -> PluginLlmCompleteResult:
+        json_schema: Any,
+        structured_output_mode: str,
+    ) -> PluginLlmStructuredResult:
         """Async sibling of :meth:`dispatch_locked`."""
         self._validate_locked_dispatch(
             capability, messages=messages, operation_hash=operation_hash,
             purpose_hash=purpose_hash, attempt=attempt, context_hash=context_hash,
             prompt_hash=prompt_hash, task_hash=task_hash, run_id=run_id, nonce=nonce,
-            implementation=implementation,
+            implementation=implementation, json_schema=json_schema,
+            structured_output_mode=structured_output_mode,
         )
         capability._claim(attempt)
         provider, model, response = await self._invoke_async(
             messages=messages, provider_override=capability.provider,
             model_override=capability.model, profile_override=None,
-            temperature=temperature, max_tokens=max_tokens, timeout=timeout,
+            temperature=None, max_tokens=capability.max_output_tokens,
+            timeout=capability.timeout_seconds,
+            extra_body=self._strict_response_format(capability),
             route_policy=PluginLlmRoutePolicy(capability.provider, capability.model),
             route_capability=capability._route,
         )
@@ -1190,6 +1356,7 @@ class PluginLlm:
             supported=True,
             runtime=transport_capability.runtime,
             possible_recipients=origins,
+            supports_strict_json_schema=transport_capability.supports_strict_json_schema,
             _transport_capability=transport_capability,
         )
 
@@ -1760,6 +1927,9 @@ def make_plugin_llm_for_test(
 
 __all__ = [
     "PLUGIN_LLM_DISPATCH_IMPLEMENTATION",
+    "PLUGIN_LLM_STRICT_MAX_OUTPUT_TOKENS",
+    "PLUGIN_LLM_STRICT_TIMEOUT_SECONDS",
+    "PLUGIN_LLM_STRUCTURED_OUTPUT_MODE",
     "PluginLlm",
     "PluginLlmTextInput",
     "PluginLlmImageInput",

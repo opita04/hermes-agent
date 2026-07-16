@@ -32,6 +32,10 @@ def _proposal(plugin_id: str = "safe-plugin") -> PluginApprovalProposal:
         run_id="run-1",
         nonce="nonce-1",
         implementation="safe-plugin:v1",
+        structured_output_mode="strict_json_schema",
+        structured_schema_digest=(
+            "5c18f1f94ab5b9e044310cf767a816f468ede8a082ce0518da03d55d49a874e0"
+        ),
     )
 
 
@@ -77,6 +81,10 @@ def test_only_broker_mints_opaque_immutable_approval_and_context_binds_plugin():
     assert approval.exact_budget_hash == "budget-hash"
     assert approval.risk == "high"
     assert approval.egress == ("https://api.example.test",)
+    assert approval.structured_output_mode == "strict_json_schema"
+    assert approval.structured_schema_digest == (
+        "5c18f1f94ab5b9e044310cf767a816f468ede8a082ce0518da03d55d49a874e0"
+    )
     with pytest.raises(AttributeError, match="immutable"):
         approval.operation_hash = "spoof"  # type: ignore[misc]
 
@@ -98,6 +106,19 @@ def test_approval_exact_match_consumes_once_and_replay_fails():
         approval.consume(expectation)
 
 
+def test_legacy_unstructured_proposal_defaults_remain_compatible():
+    proposal = replace(
+        _proposal(), structured_output_mode="", structured_schema_digest=""
+    )
+    attestation = _attestation()
+    approval = _broker().request(proposal, attestation)
+
+    approval.consume(approval_expectation(proposal, attestation))
+    assert approval.structured_output_mode == ""
+    assert approval.structured_schema_digest == ""
+    assert approval.consumed is True
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -113,6 +134,8 @@ def test_approval_exact_match_consumes_once_and_replay_fails():
         ("run_id", "other-run"),
         ("nonce", "other-nonce"),
         ("implementation", "other-implementation"),
+        ("structured_output_mode", "json_object"),
+        ("structured_schema_digest", "other-schema-digest"),
     ],
 )
 def test_approval_mismatch_and_cross_session_fail_without_consumption(field, value):
