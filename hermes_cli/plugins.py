@@ -72,7 +72,28 @@ _EVIDENCE_CAPABILITY_ARGUMENT_KEYS = frozenset({
     "_hermes_evidence_replay_capability",
 })
 
-_HOST_ONLY_ARGUMENT_KEYS = _ATTESTATION_ARGUMENT_KEYS | _EVIDENCE_CAPABILITY_ARGUMENT_KEYS
+_EVIDENCE_REQUEST_ARGUMENT_KEYS = frozenset({
+    "evidence_replay_request",
+    "plugin_evidence_replay_request",
+    "host_evidence_replay_request",
+    "_host_evidence_replay_request",
+    "_hermes_evidence_replay_request",
+})
+
+_EVIDENCE_PLAN_ARGUMENT_KEYS = frozenset({
+    "evidence_replay_plan",
+    "plugin_evidence_replay_plan",
+    "host_evidence_replay_plan",
+    "_host_evidence_replay_plan",
+    "_hermes_evidence_replay_plan",
+})
+
+_HOST_ONLY_ARGUMENT_KEYS = (
+    _ATTESTATION_ARGUMENT_KEYS
+    | _EVIDENCE_REQUEST_ARGUMENT_KEYS
+    | _EVIDENCE_PLAN_ARGUMENT_KEYS
+    | _EVIDENCE_CAPABILITY_ARGUMENT_KEYS
+)
 
 
 def _handler_accepts_attestation(handler: Callable) -> bool:
@@ -459,13 +480,28 @@ class PluginContext:
             raise PermissionError("plugin approval proposal identity mismatch")
         return await broker.arequest(proposal, attestation)
 
-    def issue_evidence_replay_capability(self, approval: Any, policy: Any) -> Any:
+    def plan_evidence_replay(self, request: Any) -> Any:
+        """Ask the host to bind a plugin-proposed request to exact local adapters."""
+        from hermes_cli.plugin_evidence import PluginEvidenceReplayRequest
+
+        broker = self._manager._plugin_evidence_replay_broker
+        attestation = self.invocation_attestation
+        if broker is None:
+            raise PermissionError("no trusted plugin evidence replay broker is available")
+        if attestation is None:
+            raise PermissionError("evidence replay planning requires host invocation provenance")
+        if not isinstance(request, PluginEvidenceReplayRequest):
+            raise PermissionError("typed plugin evidence replay request is required")
+        plugin_id = self.manifest.key or self.manifest.name
+        return broker.plan(request, attestation, plugin_id)
+
+    def issue_evidence_replay_capability(self, approval: Any, plan: Any) -> Any:
         """Exchange exact approval for a host-owned typed replay capability.
 
         Provenance is read out-of-band. A plugin cannot provide provenance,
         adapter callbacks, or capability authority through tool arguments.
         """
-        from hermes_cli.plugin_evidence import PluginEvidenceReplayPolicy
+        from hermes_cli.plugin_evidence import PluginEvidenceReplayPlan
 
         broker = self._manager._plugin_evidence_replay_broker
         attestation = self.invocation_attestation
@@ -473,10 +509,10 @@ class PluginContext:
             raise PermissionError("no trusted plugin evidence replay broker is available")
         if attestation is None:
             raise PermissionError("evidence replay requires host invocation provenance")
-        if not isinstance(policy, PluginEvidenceReplayPolicy):
-            raise PermissionError("typed plugin evidence replay policy is required")
+        if not isinstance(plan, PluginEvidenceReplayPlan):
+            raise PermissionError("sealed plugin evidence replay plan is required")
         plugin_id = self.manifest.key or self.manifest.name
-        return broker.issue(approval, policy, attestation, plugin_id=plugin_id)
+        return broker.issue(approval, plan, attestation, plugin_id=plugin_id)
 
     # -- tool registration --------------------------------------------------
 
@@ -523,15 +559,45 @@ class PluginContext:
 
         @functools.wraps(original_handler)
         def attested_handler(args: dict, **kwargs: Any) -> Any:
-            from hermes_cli.invocation_attestation import current_invocation_attestation
+            from hermes_cli.invocation_attestation import (
+                HostInvocationAttestation,
+                current_invocation_attestation,
+            )
+            from hermes_cli.plugin_evidence import (
+                PluginEvidenceReplayCapability,
+                PluginEvidenceReplayPlan,
+                PluginEvidenceReplayRequest,
+            )
+
+            host_only_types = (
+                HostInvocationAttestation,
+                PluginEvidenceReplayRequest,
+                PluginEvidenceReplayPlan,
+                PluginEvidenceReplayCapability,
+            )
+
+            def contains_host_only(value: Any, seen: set[int] | None = None) -> bool:
+                if isinstance(value, host_only_types):
+                    return True
+                if not isinstance(value, (dict, list, tuple, set, frozenset)):
+                    return False
+                seen = set() if seen is None else seen
+                marker = id(value)
+                if marker in seen:
+                    return False
+                seen.add(marker)
+                values = (
+                    (*value.keys(), *value.values()) if isinstance(value, dict) else value
+                )
+                return any(contains_host_only(item, seen) for item in values)
 
             clean_args = {
                 key: value for key, value in (args or {}).items()
-                if key not in _HOST_ONLY_ARGUMENT_KEYS
+                if key not in _HOST_ONLY_ARGUMENT_KEYS and not contains_host_only(value)
             }
             clean_kwargs = {
                 key: value for key, value in kwargs.items()
-                if key not in _HOST_ONLY_ARGUMENT_KEYS
+                if key not in _HOST_ONLY_ARGUMENT_KEYS and not contains_host_only(value)
             }
             attestation = current_invocation_attestation()
             if _handler_accepts_attestation(original_handler):

@@ -16,7 +16,8 @@ from hermes_cli.plugin_approval import (
     PluginApprovalProposal,
 )
 from hermes_cli.plugin_evidence import (
-    EvidenceAdapterBinding,
+    EVIDENCE_REPLAY_IMPLEMENTATION,
+    EVIDENCE_REPLAY_OPERATION,
     EvidenceAdapterRegistration,
     EvidenceReplayResult,
     EvidenceRepository,
@@ -26,7 +27,8 @@ from hermes_cli.plugin_evidence import (
     IssueEvidenceRequest,
     PluginEvidenceReplayCapability,
     PluginEvidenceReplayError,
-    PluginEvidenceReplayPolicy,
+    PluginEvidenceReplayPlan,
+    PluginEvidenceReplayRequest,
     RegisteredCommandEvidenceRequest,
     RegisteredTestEvidenceRequest,
     UrlEvidenceRequest,
@@ -56,7 +58,9 @@ class FakeAdapter:
 
 
 def _attestation(session_id: str = "session-1"):
-    return new_local_attestation(surface="desktop", session_id=session_id, profile="work")
+    return new_local_attestation(
+        surface="desktop", session_id=session_id, profile="work"
+    )
 
 
 def _registration(
@@ -81,45 +85,38 @@ def _registration(
     )
 
 
-def _policy(tmp_path, kinds=("file_span",), **changes):
+def _request(tmp_path, kinds=("file_span",), **changes):
     values = dict(
         approved_roots=(str(tmp_path),),
         repositories=(EvidenceRepository(repository_id="repo", root=str(tmp_path)),),
         registered_tool_ids=("tests:unit", "command:status"),
         https_origins=("https://issues.example.test",),
-        owner_uid=os.getuid(),
-        sandbox_profile="evidence-ro",
-        sandbox_attestation="sandbox:sha256:one",
         max_bytes=1024,
         max_seconds=10,
         max_operations=1,
-        adapters=tuple(
-            EvidenceAdapterBinding(
-                kind=kind,
-                registration_id=f"fake:{kind}:v1",
-                digest=f"sha256:{kind}",
-            )
-            for kind in kinds
-        ),
+        required_kinds=tuple(kinds),
     )
     values.update(changes)
-    return PluginEvidenceReplayPolicy(**values)
+    return PluginEvidenceReplayRequest(**values)
 
 
-def _approval(policy, attestation, *, now=None):
-    proposal = PluginApprovalProposal(
+def _approval(plan, attestation, *, now=None, **changes):
+    values = dict(
         plugin_id="safe-plugin",
-        operation_hash="replay-evidence",
+        operation_hash=EVIDENCE_REPLAY_OPERATION,
         task_hash="task-1",
-        evidence_authority_hash=policy.policy_digest,
-        exact_budget_hash=policy.budget_digest,
+        evidence_authority_hash=plan.authority_hash,
+        exact_budget_hash=plan.budget_hash,
         risk="bounded-read",
         distinct_approver_required=False,
-        egress=policy.https_origins,
+        egress=plan.egress,
         run_id="run-1",
         nonce="nonce-1",
-        implementation="host-evidence:v1",
+        implementation=EVIDENCE_REPLAY_IMPLEMENTATION,
+        evidence_plan_id=plan.plan_id,
     )
+    values.update(changes)
+    proposal = PluginApprovalProposal(**values)
     kwargs = {"clock": lambda: now[0]} if now is not None else {}
     broker = HostPluginApprovalBroker(
         lambda proposal, provenance: PluginApprovalDecision(
@@ -131,49 +128,57 @@ def _approval(policy, attestation, *, now=None):
     return broker.request(proposal, attestation)
 
 
-def _cap(tmp_path, kinds=("file_span",), *, policy_changes=None, adapters=None, now=None):
-    policy = _policy(tmp_path, kinds, **(policy_changes or {}))
-    host = HostPluginEvidenceReplayBroker(clock=(lambda: now[0]) if now is not None else __import__("time").time)
+def _cap(
+    tmp_path, kinds=("file_span",), *, policy_changes=None, adapters=None, now=None
+):
+    request = _request(tmp_path, kinds, **(policy_changes or {}))
+    host = HostPluginEvidenceReplayBroker(
+        clock=(lambda: now[0]) if now is not None else __import__("time").time
+    )
     callbacks = {}
     for kind in kinds:
         callback = (adapters or {}).get(kind, FakeAdapter(kind))
         callbacks[kind] = callback
         host.register_adapter(_registration(kind), callback)
     attestation = _attestation()
-    approval = _approval(policy, attestation, now=now)
     with invocation_attestation_scope(attestation):
-        cap = host.issue(approval, policy, attestation, plugin_id="safe-plugin")
-    return cap, attestation, callbacks, host, policy
+        plan = host.plan(request, attestation, "safe-plugin")
+        approval = _approval(plan, attestation, now=now)
+        cap = host.issue(approval, plan, attestation, plugin_id="safe-plugin")
+    return cap, attestation, callbacks, host, request
 
 
-def test_capability_is_host_minted_immutable_approval_bound_and_context_exposed(tmp_path):
-    policy = _policy(tmp_path)
+def test_capability_is_host_minted_immutable_approval_bound_and_context_exposed(
+    tmp_path,
+):
+    request = _request(tmp_path)
     adapter = FakeAdapter("file_span")
     host = HostPluginEvidenceReplayBroker()
     host.register_adapter(_registration("file_span"), adapter)
     attestation = _attestation()
-    approval = _approval(policy, attestation)
     ctx = PluginContext(
         PluginManifest(name="safe-plugin", key="safe-plugin", source="user"),
         PluginManager(plugin_evidence_replay_broker=host),
     )
 
-    with pytest.raises(TypeError, match="trusted host"):
-        PluginEvidenceReplayCapability(  # type: ignore[call-arg]
-            _seal=object(), approval=approval, policy=policy, adapters={}, now=0, clock=lambda: 0
-        )
     with invocation_attestation_scope(attestation):
-        cap = ctx.issue_evidence_replay_capability(approval, policy)
+        plan = ctx.plan_evidence_replay(request)
+        approval = _approval(plan, attestation)
+        cap = ctx.issue_evidence_replay_capability(approval, plan)
     assert approval.consumed
     assert cap.approval_id == approval.approval_id
     assert cap.request_id == attestation.request_id
-    assert cap.policy_digest == policy.policy_digest
-    assert cap.adapter_bindings == policy.adapters
+    assert cap.policy_digest == plan.authority_hash
+    assert cap.budget_digest == plan.budget_hash
+    assert not hasattr(plan, "policy")
+    assert not hasattr(plan, "adapters")
+    assert not hasattr(plan, "owner_uid")
+    assert not hasattr(plan, "sandbox_profile")
     with pytest.raises(AttributeError, match="immutable"):
         cap.max_bytes = 999999  # type: ignore[misc]
 
 
-def test_plugin_tool_arguments_cannot_supply_or_override_capability():
+def test_plugin_tool_arguments_cannot_supply_request_plan_or_capability(tmp_path):
     from tools.registry import registry
 
     seen = {}
@@ -197,11 +202,20 @@ def test_plugin_tool_arguments_cannot_supply_or_override_capability():
     try:
         wrapped = registry._tools[name].handler
         wrapped(
-            {"evidence_replay_capability": object(), "safe": "value"},
+            {
+                "evidence_replay_request": object(),
+                "plugin_evidence_replay_plan": object(),
+                "evidence_replay_capability": object(),
+                "disguised_host_object": _request(tmp_path),
+                "nested_host_object": {"value": [_request(tmp_path)]},
+                "safe": "value",
+            },
+            host_evidence_replay_request=object(),
+            host_evidence_replay_plan=object(),
             host_evidence_replay_capability=object(),
         )
         assert seen["args"] == {"safe": "value"}
-        assert "host_evidence_replay_capability" not in seen["kwargs"]
+        assert seen["kwargs"] == {"invocation_attestation": None}
     finally:
         registry._tools.pop(name, None)
 
@@ -224,20 +238,26 @@ def test_file_span_rejects_traversal_symlink_and_hardlink_before_callback(tmp_pa
         (hardlink, "hard-linked"),
     ):
         callback = FakeAdapter("file_span")
-        cap, attestation, _, _, _ = _cap(
-            allowed, adapters={"file_span": callback}
-        )
-        with invocation_attestation_scope(attestation), pytest.raises(
-            PluginEvidenceReplayError, match=message
+        cap, attestation, _, _, _ = _cap(allowed, adapters={"file_span": callback})
+        with (
+            invocation_attestation_scope(attestation),
+            pytest.raises(PluginEvidenceReplayError, match=message),
         ):
-            cap.replay_file_span(FileSpanEvidenceRequest(path=str(path), start_line=1, end_line=1))
+            cap.replay_file_span(
+                FileSpanEvidenceRequest(path=str(path), start_line=1, end_line=1)
+            )
         assert callback.calls == []
         assert cap.operations_used == 0
 
 
 def test_typed_replays_allow_exact_resources_and_batch_bounds(tmp_path):
     kinds = (
-        "file_span", "registered_command", "registered_test", "git_object", "url", "issue"
+        "file_span",
+        "registered_command",
+        "registered_test",
+        "git_object",
+        "url",
+        "issue",
     )
     cap, attestation, callbacks, _, _ = _cap(
         tmp_path, kinds, policy_changes={"max_operations": 6}
@@ -246,37 +266,55 @@ def test_typed_replays_allow_exact_resources_and_batch_bounds(tmp_path):
     evidence.write_text("one\ntwo\n", encoding="utf-8")
 
     with invocation_attestation_scope(attestation):
-        assert cap.replay_file_span(FileSpanEvidenceRequest(path=str(evidence), start_line=1, end_line=2)).content
+        assert cap.replay_file_span(
+            FileSpanEvidenceRequest(path=str(evidence), start_line=1, end_line=2)
+        ).content
         assert cap.replay_registered_command(
-            RegisteredCommandEvidenceRequest(tool_id="tests:unit", parameters={"suite": "host"})
+            RegisteredCommandEvidenceRequest(
+                tool_id="tests:unit", parameters={"suite": "host"}
+            )
         ).content
         assert cap.replay_registered_test(
-            RegisteredTestEvidenceRequest(tool_id="tests:unit", test_ids=("host::bounded",))
+            RegisteredTestEvidenceRequest(
+                tool_id="tests:unit", test_ids=("host::bounded",)
+            )
         ).content
         assert cap.replay_git_object(
             GitObjectEvidenceRequest(repository_id="repo", object_id="a" * 40)
         ).content
-        assert cap.replay_url(UrlEvidenceRequest(url="https://issues.example.test/api/evidence")).content
+        assert cap.replay_url(
+            UrlEvidenceRequest(url="https://issues.example.test/api/evidence")
+        ).content
         assert cap.replay_issue(
             IssueEvidenceRequest(
-                origin="https://issues.example.test", repository_id="repo", issue_id="42"
+                origin="https://issues.example.test",
+                repository_id="repo",
+                issue_id="42",
             )
         ).content
-        with pytest.raises(PluginEvidenceReplayError, match="operation budget exhausted"):
+        with pytest.raises(
+            PluginEvidenceReplayError, match="operation budget exhausted"
+        ):
             cap.replay_url(UrlEvidenceRequest(url="https://issues.example.test/again"))
     assert all(len(callbacks[kind].calls) == 1 for kind in kinds)
 
 
-def test_tool_substitution_unapproved_origin_and_git_revision_fail_with_zero_callback(tmp_path):
+def test_tool_substitution_unapproved_origin_and_git_revision_fail_with_zero_callback(
+    tmp_path,
+):
     kinds = ("registered_command", "git_object", "url")
     cap, attestation, callbacks, _, _ = _cap(
         tmp_path, kinds, policy_changes={"max_operations": 3}
     )
     with invocation_attestation_scope(attestation):
         with pytest.raises(PluginEvidenceReplayError, match="tool ID"):
-            cap.replay_registered_command(RegisteredCommandEvidenceRequest(tool_id="shell", parameters={}))
+            cap.replay_registered_command(
+                RegisteredCommandEvidenceRequest(tool_id="shell", parameters={})
+            )
         with pytest.raises(PluginEvidenceReplayError, match="full object ID"):
-            cap.replay_git_object(GitObjectEvidenceRequest(repository_id="repo", object_id="HEAD^{tree}"))
+            cap.replay_git_object(
+                GitObjectEvidenceRequest(repository_id="repo", object_id="HEAD^{tree}")
+            )
         with pytest.raises(PluginEvidenceReplayError, match="origin"):
             cap.replay_url(UrlEvidenceRequest(url="https://evil.example/path"))
     assert all(callback.calls == [] for callback in callbacks.values())
@@ -289,71 +327,223 @@ def test_cross_origin_redirect_is_rejected_without_followup_and_burns_use(tmp_pa
     with invocation_attestation_scope(attestation):
         with pytest.raises(PluginEvidenceReplayError, match="redirected"):
             cap.replay_url(UrlEvidenceRequest(url="https://issues.example.test/start"))
-        with pytest.raises(PluginEvidenceReplayError, match="operation budget exhausted"):
+        with pytest.raises(
+            PluginEvidenceReplayError, match="operation budget exhausted"
+        ):
             cap.replay_url(UrlEvidenceRequest(url="https://issues.example.test/start"))
     assert len(callback.calls) == 1
 
 
+def _planned(tmp_path, *, now=None, kinds=("file_span",)):
+    clock = (lambda: now[0]) if now is not None else __import__("time").time
+    host = HostPluginEvidenceReplayBroker(clock=clock, plan_ttl_seconds=5)
+    callback = FakeAdapter(kinds[0])
+    for kind in kinds:
+        host.register_adapter(
+            _registration(kind), callback if kind == kinds[0] else FakeAdapter(kind)
+        )
+    attestation = _attestation()
+    plan = host.plan(_request(tmp_path, kinds), attestation, "safe-plugin")
+    return host, attestation, plan, callback
+
+
+def test_request_has_no_host_owned_or_callback_fields_and_plan_is_sealed(tmp_path):
+    request = _request(tmp_path)
+    assert set(request.__dataclass_fields__) == {
+        "approved_roots",
+        "repositories",
+        "registered_tool_ids",
+        "https_origins",
+        "required_kinds",
+        "max_bytes",
+        "max_seconds",
+        "max_operations",
+    }
+    with pytest.raises(TypeError):
+        PluginEvidenceReplayRequest(  # type: ignore[call-arg]
+            required_kinds=("file_span",),
+            max_bytes=1,
+            max_seconds=1,
+            owner_uid=os.getuid(),
+            callback=lambda _: None,
+        )
+    with pytest.raises(TypeError, match="trusted host"):
+        PluginEvidenceReplayPlan(  # type: ignore[call-arg]
+            _seal=object(),
+            _broker_id="forged",
+            plugin_id="safe-plugin",
+            attestation=_attestation(),
+            authority_hash="a",
+            budget_hash="b",
+            egress=(),
+            issued_at=0,
+            expires_at=1,
+        )
+
+
+def test_forged_policy_and_object_level_plan_mutation_are_rejected(tmp_path):
+    host, attestation, plan, callback = _planned(tmp_path)
+    approval = _approval(plan, attestation)
+    with pytest.raises(PluginEvidenceReplayError, match="sealed evidence replay plan"):
+        host.issue(approval, object(), attestation, plugin_id="safe-plugin")  # type: ignore[arg-type]
+    object.__setattr__(plan, "expires_at", plan.expires_at + 10_000)
+    with pytest.raises(PluginEvidenceReplayError, match="seal or broker"):
+        host.issue(approval, plan, attestation, plugin_id="safe-plugin")
+    assert not approval.consumed
+    assert callback.calls == []
+
+
+def test_missing_and_ambiguous_adapter_selection_fail_with_zero_callback(tmp_path):
+    attestation = _attestation()
+    missing = HostPluginEvidenceReplayBroker()
+    with pytest.raises(PluginEvidenceReplayError, match="no host evidence adapter"):
+        missing.plan(_request(tmp_path), attestation, "safe-plugin")
+
+    host = HostPluginEvidenceReplayBroker()
+    first = FakeAdapter("file_span")
+    second = FakeAdapter("file_span")
+    host.register_adapter(_registration("file_span"), first)
+    duplicate = replace(_registration("file_span"), registration_id="fake:file_span:v2")
+    host.register_adapter(duplicate, second)
+    with pytest.raises(PluginEvidenceReplayError, match="ambiguous"):
+        host.plan(_request(tmp_path), attestation, "safe-plugin")
+    assert first.calls == second.calls == []
+
+
 @pytest.mark.parametrize(
-    "registration_change",
+    "field,value",
     [
-        {"digest": "sha256:changed"},
-        {"uid": os.getuid() + 1},
-        {"sandbox_profile": "different-sandbox"},
-        {"sandbox_attestation": "sandbox:sha256:changed"},
-        {"max_bytes": 512},
-        {"max_seconds": 5},
+        ("digest", "sha256:changed"),
+        ("owner_uid", os.getuid() + 1),
+        ("sandbox_profile", "different-sandbox"),
+        ("sandbox_attestation", "sandbox:sha256:changed"),
+        ("max_bytes", 512),
+        ("max_seconds", 5),
     ],
 )
-def test_adapter_identity_sandbox_uid_and_bounds_changes_reject_before_callback(
-    tmp_path, registration_change
+def test_adapter_substitution_sandbox_uid_and_bounds_drift_reject_before_callback(
+    tmp_path, field, value
 ):
-    policy = _policy(tmp_path)
-    callback = FakeAdapter("file_span")
-    host = HostPluginEvidenceReplayBroker()
-    host.register_adapter(_registration("file_span", **registration_change), callback)
-    attestation = _attestation()
-    approval = _approval(policy, attestation)
+    host, attestation, plan, callback = _planned(tmp_path)
+    original = host._adapters["fake:file_span:v1"]
+    changed_registration = replace(original.public, **{field: value})
+    host._adapters["fake:file_span:v1"] = type(original)(changed_registration, callback)
+    approval = _approval(plan, attestation)
     with pytest.raises(PluginEvidenceReplayError, match="changed"):
-        host.issue(approval, policy, attestation, plugin_id="safe-plugin")
+        host.issue(approval, plan, attestation, plugin_id="safe-plugin")
     assert callback.calls == []
-    assert approval.consumed is False
+    assert not approval.consumed
 
 
-def test_sandbox_and_bounds_policy_changes_break_approval_digest_before_callback(tmp_path):
-    original = _policy(tmp_path)
-    changed = replace(original, sandbox_attestation="sandbox:sha256:changed", max_bytes=2048)
-    callback = FakeAdapter("file_span")
-    host = HostPluginEvidenceReplayBroker()
-    host.register_adapter(_registration("file_span"), callback)
-    attestation = _attestation()
-    approval = _approval(original, attestation)
-    with pytest.raises(PluginEvidenceReplayError, match="digest"):
-        host.issue(approval, changed, attestation, plugin_id="safe-plugin")
+def test_adapter_added_after_plan_makes_issue_ambiguous(tmp_path):
+    host, attestation, plan, callback = _planned(tmp_path)
+    host.register_adapter(
+        replace(_registration("file_span"), registration_id="fake:file_span:v2"),
+        FakeAdapter("file_span"),
+    )
+    approval = _approval(plan, attestation)
+    with pytest.raises(PluginEvidenceReplayError, match="changed"):
+        host.issue(approval, plan, attestation, plugin_id="safe-plugin")
+    assert callback.calls == []
+    assert not approval.consumed
+
+
+@pytest.mark.parametrize(
+    "approval_change,match",
+    [
+        ({"evidence_authority_hash": "wrong"}, "authority"),
+        ({"exact_budget_hash": "wrong"}, "budget"),
+        ({"egress": ("https://wrong.example",)}, "egress"),
+        ({"evidence_plan_id": "wrong-plan"}, "plan"),
+        ({"operation_hash": "wrong"}, "operation"),
+        ({"implementation": "wrong"}, "implementation"),
+    ],
+)
+def test_approval_digest_egress_operation_and_implementation_mismatch_do_not_consume(
+    tmp_path, approval_change, match
+):
+    host, attestation, plan, callback = _planned(tmp_path)
+    approval = _approval(plan, attestation, **approval_change)
+    with pytest.raises(PluginEvidenceReplayError, match=match):
+        host.issue(approval, plan, attestation, plugin_id="safe-plugin")
+    assert not approval.consumed
     assert callback.calls == []
 
 
-def test_replay_expiry_cross_session_and_unknown_gateway_provenance_fail_closed(tmp_path):
+def test_approval_task_run_nonce_are_exactly_consumed(tmp_path):
+    host, attestation, plan, _ = _planned(tmp_path)
+    approval = _approval(
+        plan,
+        attestation,
+        task_hash="exact-task",
+        run_id="exact-run",
+        nonce="exact-nonce",
+    )
+    cap = host.issue(approval, plan, attestation, plugin_id="safe-plugin")
+    assert approval.consumed
+    assert cap.approval_id == approval.approval_id
+
+
+def test_plan_expiry_replay_cross_broker_and_cross_session_fail(tmp_path):
+    now = [100.0]
+    host, attestation, plan, callback = _planned(tmp_path, now=now)
+    approval = _approval(plan, attestation, now=now)
+    other_attestation = _attestation("other-session")
+    with pytest.raises(PluginEvidenceReplayError, match="provenance"):
+        host.issue(approval, plan, other_attestation, plugin_id="safe-plugin")
+    assert not approval.consumed
+
+    other_host = HostPluginEvidenceReplayBroker(clock=lambda: now[0])
+    other_host.register_adapter(_registration("file_span"), callback)
+    with pytest.raises(PluginEvidenceReplayError, match="seal or broker"):
+        other_host.issue(approval, plan, attestation, plugin_id="safe-plugin")
+    assert not approval.consumed
+
+    now[0] = plan.expires_at
+    with pytest.raises(PluginEvidenceReplayError, match="plan expired"):
+        host.issue(approval, plan, attestation, plugin_id="safe-plugin")
+    assert not approval.consumed
+
+    now[0] = 100.0
+    fresh_plan = host.plan(_request(tmp_path), attestation, "safe-plugin")
+    first = _approval(fresh_plan, attestation, now=now, nonce="first")
+    host.issue(first, fresh_plan, attestation, plugin_id="safe-plugin")
+    second = _approval(fresh_plan, attestation, now=now, nonce="second")
+    with pytest.raises(PluginEvidenceReplayError, match="already consumed"):
+        host.issue(second, fresh_plan, attestation, plugin_id="safe-plugin")
+    assert not second.consumed
+
+
+def test_approval_replay_and_unavailable_provenance_fail_closed(tmp_path):
+    host, attestation, plan, callback = _planned(tmp_path)
+    approval = _approval(plan, attestation)
+    host.issue(approval, plan, attestation, plugin_id="safe-plugin")
+    new_plan = host.plan(_request(tmp_path), attestation, "safe-plugin")
+    with pytest.raises(PluginEvidenceReplayError, match="plan"):
+        host.issue(approval, new_plan, attestation, plugin_id="safe-plugin")
+
+    gateway = unavailable_attestation(surface="gateway", session_id="s", profile="work")
+    with pytest.raises(PluginEvidenceReplayError, match="local OS provenance"):
+        host.plan(_request(tmp_path), gateway, "safe-plugin")
+    assert callback.calls == []
+
+
+def test_replay_expiry_cross_session_and_unknown_gateway_provenance_fail_closed(
+    tmp_path,
+):
     now = [100.0]
     cap, attestation, callback_map, _, _ = _cap(tmp_path, ("url",), now=now)
     callback = callback_map["url"]
 
-    with invocation_attestation_scope(_attestation("other-session")), pytest.raises(
-        PluginEvidenceReplayError, match="does not match"
+    with (
+        invocation_attestation_scope(_attestation("other-session")),
+        pytest.raises(PluginEvidenceReplayError, match="does not match"),
     ):
         cap.replay_url(UrlEvidenceRequest(url="https://issues.example.test/x"))
     now[0] = cap.expires_at
-    with invocation_attestation_scope(attestation), pytest.raises(
-        PluginEvidenceReplayError, match="expired"
+    with (
+        invocation_attestation_scope(attestation),
+        pytest.raises(PluginEvidenceReplayError, match="expired"),
     ):
         cap.replay_url(UrlEvidenceRequest(url="https://issues.example.test/x"))
     assert callback.calls == []
-
-    policy = _policy(tmp_path)
-    approval = _approval(policy, attestation)
-    host = HostPluginEvidenceReplayBroker()
-    host.register_adapter(_registration("file_span"), FakeAdapter("file_span"))
-    gateway = unavailable_attestation(surface="gateway", session_id="s", profile="work")
-    with pytest.raises(PluginEvidenceReplayError, match="local OS provenance"):
-        host.issue(approval, policy, gateway, plugin_id="safe-plugin")
-    assert approval.consumed is False

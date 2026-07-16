@@ -36,11 +36,19 @@ class PluginApprovalProposal:
     run_id: str
     nonce: str
     implementation: str
+    evidence_plan_id: str = ""
 
     def __post_init__(self) -> None:
         fields = (
-            "plugin_id", "operation_hash", "task_hash", "evidence_authority_hash",
-            "exact_budget_hash", "risk", "run_id", "nonce", "implementation",
+            "plugin_id",
+            "operation_hash",
+            "task_hash",
+            "evidence_authority_hash",
+            "exact_budget_hash",
+            "risk",
+            "run_id",
+            "nonce",
+            "implementation",
         )
         for name in fields:
             value = getattr(self, name)
@@ -54,6 +62,9 @@ class PluginApprovalProposal:
         ):
             raise ValueError("plugin approval egress must be an exact tuple of strings")
         object.__setattr__(self, "egress", tuple(item.strip() for item in self.egress))
+        if not isinstance(self.evidence_plan_id, str):
+            raise TypeError("plugin approval evidence_plan_id must be a string")
+        object.__setattr__(self, "evidence_plan_id", self.evidence_plan_id.strip())
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -85,6 +96,7 @@ class PluginApprovalExpectation:
     run_id: str
     nonce: str
     implementation: str
+    evidence_plan_id: str = ""
 
 
 _APPROVAL_SEAL = object()
@@ -94,11 +106,29 @@ class HostPluginApproval:
     """Opaque, process-local, expiring, exactly-once approval capability."""
 
     __slots__ = (
-        "approval_id", "plugin_id", "request_id", "principal_subject", "session_id",
-        "surface", "profile", "operation_hash", "task_hash",
-        "evidence_authority_hash", "exact_budget_hash", "risk",
-        "distinct_approver_required", "approver_subject", "egress", "run_id",
-        "nonce", "implementation", "issued_at", "expires_at", "_seal", "_lock",
+        "approval_id",
+        "plugin_id",
+        "request_id",
+        "principal_subject",
+        "session_id",
+        "surface",
+        "profile",
+        "operation_hash",
+        "task_hash",
+        "evidence_authority_hash",
+        "exact_budget_hash",
+        "risk",
+        "distinct_approver_required",
+        "approver_subject",
+        "egress",
+        "run_id",
+        "nonce",
+        "implementation",
+        "evidence_plan_id",
+        "issued_at",
+        "expires_at",
+        "_seal",
+        "_lock",
         "_consumed",
     )
 
@@ -114,7 +144,9 @@ class HostPluginApproval:
         expires_at: float,
     ) -> None:
         if _seal is not _APPROVAL_SEAL:
-            raise TypeError("HostPluginApproval can only be created by a trusted approval broker")
+            raise TypeError(
+                "HostPluginApproval can only be created by a trusted approval broker"
+            )
         self.approval_id = approval_id
         self.plugin_id = proposal.plugin_id
         self.request_id = attestation.request_id
@@ -133,6 +165,7 @@ class HostPluginApproval:
         self.run_id = proposal.run_id
         self.nonce = proposal.nonce
         self.implementation = proposal.implementation
+        self.evidence_plan_id = proposal.evidence_plan_id
         self.issued_at = issued_at
         self.expires_at = expires_at
         self._seal = _APPROVAL_SEAL
@@ -177,7 +210,9 @@ class HostPluginApproval:
         }
         with self._lock:
             if self._consumed:
-                raise PluginApprovalError("plugin approval capability was already consumed")
+                raise PluginApprovalError(
+                    "plugin approval capability was already consumed"
+                )
             if (time.time() if now is None else now) >= self.expires_at:
                 raise PluginApprovalError("plugin approval capability expired")
             for name, value in expected.items():
@@ -221,17 +256,30 @@ class HostPluginApprovalBroker:
         if not isinstance(attestation, HostInvocationAttestation):
             raise PluginApprovalError("host invocation attestation is required")
         if not attestation.authenticated or not attestation.request_id:
-            raise PluginApprovalError("authenticated host invocation provenance is required")
+            raise PluginApprovalError(
+                "authenticated host invocation provenance is required"
+            )
         if not isinstance(decision, PluginApprovalDecision):
-            raise PluginApprovalError("trusted approval broker returned an invalid decision")
+            raise PluginApprovalError(
+                "trusted approval broker returned an invalid decision"
+            )
         if not isinstance(decision.approved, bool):
-            raise PluginApprovalError("trusted approval broker returned a non-boolean decision")
+            raise PluginApprovalError(
+                "trusted approval broker returned a non-boolean decision"
+            )
         if not decision.approved:
-            raise PluginApprovalError(decision.reason or "plugin operation was not approved")
+            raise PluginApprovalError(
+                decision.reason or "plugin operation was not approved"
+            )
         approver = decision.approver_subject.strip()
         if not approver:
-            raise PluginApprovalError("trusted approval decision must identify the approver")
-        if proposal.distinct_approver_required and approver == attestation.principal_subject:
+            raise PluginApprovalError(
+                "trusted approval decision must identify the approver"
+            )
+        if (
+            proposal.distinct_approver_required
+            and approver == attestation.principal_subject
+        ):
             raise PluginApprovalError("plugin operation requires a distinct approver")
 
     def _mint(
@@ -291,6 +339,7 @@ def approval_expectation(
         run_id=proposal.run_id,
         nonce=proposal.nonce,
         implementation=proposal.implementation,
+        evidence_plan_id=proposal.evidence_plan_id,
     )
 
 
