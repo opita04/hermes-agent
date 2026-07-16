@@ -50,6 +50,7 @@ import os
 import re
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path  # noqa: F401 — used by test mocks
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
@@ -729,6 +730,280 @@ _AUTH_JSON_PATH = get_hermes_home() / "auth.json"
 # they want explicitly (from config.yaml model.model, auxiliary.<task>.model,
 # or the user's active Codex model selection).
 _CODEX_AUX_BASE_URL = "https://chatgpt.com/backend-api/codex"
+
+
+class StrictAuxiliaryTransportError(RuntimeError):
+    """A strict auxiliary request could not preserve its routing contract."""
+
+
+_STRICT_CAPABILITY_SEAL = object()
+_STRICT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+_STRICT_OPENAI_ORIGIN = "https://api.openai.com"
+_STRICT_CODEX_ORIGIN = "https://chatgpt.com"
+
+
+@dataclass(frozen=True)
+class StrictAuxiliaryTransportCapability:
+    """Preflight result binding one model to one transport and HTTPS origin.
+
+    The credential-bearing SDK client is deliberately private and omitted from
+    repr/equality.  Capabilities are process-local: callers cannot serialize a
+    token or reconstruct one from the public attribution fields.
+    """
+
+    provider: str
+    model: str
+    runtime: str
+    https_origins: Tuple[str, ...]
+    supports_provider_retrieval: bool = False
+    max_transport_attempts: int = 1
+    _client: Any = field(default=None, repr=False, compare=False)
+    _seal: object = field(default=None, repr=False, compare=False)
+
+
+def _strict_https_origin(value: Any) -> str:
+    """Return a canonical HTTPS origin, rejecting URLs that are not origins."""
+    raw = str(value or "").strip()
+    try:
+        parsed = urlparse(raw)
+    except Exception as exc:
+        raise StrictAuxiliaryTransportError("strict auxiliary origin is invalid") from exc
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise StrictAuxiliaryTransportError("strict auxiliary origin must be an unambiguous HTTPS origin")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise StrictAuxiliaryTransportError("strict auxiliary origin has an invalid port") from exc
+    host = parsed.hostname.lower().rstrip(".")
+    if port not in {None, 443}:
+        return f"https://{host}:{port}"
+    return f"https://{host}"
+
+
+def _strict_client_origin(client: Any) -> str:
+    raw = str(getattr(client, "base_url", "") or "").strip()
+    try:
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            raise ValueError
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError
+        port = parsed.port
+    except (TypeError, ValueError) as exc:
+        raise StrictAuxiliaryTransportError("strict auxiliary client has no valid HTTPS origin") from exc
+    host = parsed.hostname.lower().rstrip(".")
+    if port not in {None, 443}:
+        return f"https://{host}:{port}"
+    return f"https://{host}"
+
+
+def _strict_normalize_model(provider: str, model: Any) -> str:
+    raw = str(model or "").strip()
+    if not raw or any(char.isspace() for char in raw):
+        raise StrictAuxiliaryTransportError("strict auxiliary transport requires an explicit model")
+    # OpenAI model selectors are sometimes displayed as ``openai/<slug>``.
+    # Strip only that exact namespace; arbitrary aggregator namespaces are
+    # not accepted because they do not identify an OpenAI recipient.
+    if raw.lower().startswith("openai/"):
+        raw = raw.split("/", 1)[1].strip()
+    if not raw or "/" in raw:
+        raise StrictAuxiliaryTransportError(
+            f"strict auxiliary model is ambiguous for provider {provider!r}"
+        )
+    return raw
+
+
+def _strict_codex_credential() -> Optional[str]:
+    """Read one Codex credential without selecting/rotating a pool entry."""
+    entry = _peek_pool_entry("openai-codex")
+    if entry is not None:
+        base_url = _pool_runtime_base_url(entry, _CODEX_AUX_BASE_URL)
+        if str(base_url or "").strip().rstrip("/") != _CODEX_AUX_BASE_URL:
+            raise StrictAuxiliaryTransportError("Codex credential has an ambiguous base URL")
+        token = _pool_runtime_api_key(entry)
+        if token:
+            return token
+    try:
+        from hermes_cli.auth import _read_codex_tokens
+
+        token = (_read_codex_tokens().get("tokens", {}).get("access_token") or "").strip()
+    except Exception:
+        return None
+    if not token:
+        return None
+    parts = token.split(".")
+    if len(parts) >= 2:
+        try:
+            import base64
+
+            payload = parts[1]
+            payload += "=" * (-len(payload) % 4)
+            expiry = json.loads(base64.urlsafe_b64decode(payload)).get("exp", 0)
+        except Exception:
+            # A JWT-shaped token whose claims cannot be decoded cannot be
+            # safely preflighted for expiry.  Non-JWT opaque OAuth tokens are
+            # still accepted, matching the auth store's supported formats.
+            return None
+        if expiry and time.time() > expiry:
+            return None
+    return token
+
+
+def preflight_strict_auxiliary_transport(
+    provider: str,
+    model: str,
+) -> StrictAuxiliaryTransportCapability:
+    """Resolve an exact OpenAI transport without accepting a request payload.
+
+    This resolver intentionally does not call ``resolve_provider_client`` and
+    therefore cannot enter auto/main/custom routing, fallback chains, vision
+    routing, or credential rotation.  SDK retries are explicitly disabled.
+    """
+    raw_provider = str(provider or "").strip().lower()
+    if raw_provider == "codex":
+        raw_provider = "openai-codex"
+    if raw_provider not in {"openai", "openai-codex"}:
+        raise StrictAuxiliaryTransportError(
+            "strict auxiliary transport supports only explicit 'openai' or 'openai-codex'"
+        )
+    normalized_model = _strict_normalize_model(raw_provider, model)
+
+    if raw_provider == "openai":
+        if str(os.getenv("OPENAI_BASE_URL", "") or "").strip():
+            raise StrictAuxiliaryTransportError(
+                "OPENAI_BASE_URL is not allowed for the strict OpenAI auxiliary transport"
+            )
+        credential = str(os.getenv("OPENAI_API_KEY", "") or "").strip()
+        if not credential:
+            raise StrictAuxiliaryTransportError("strict OpenAI credentials are unavailable")
+        client = _create_openai_client(
+            api_key=credential,
+            base_url=_STRICT_OPENAI_BASE_URL,
+            max_retries=0,
+        )
+        return StrictAuxiliaryTransportCapability(
+            provider="openai",
+            model=normalized_model,
+            runtime="openai_chat_completions",
+            https_origins=(_STRICT_OPENAI_ORIGIN,),
+            _client=client,
+            _seal=_STRICT_CAPABILITY_SEAL,
+        )
+
+    credential = _strict_codex_credential()
+    if not credential:
+        raise StrictAuxiliaryTransportError("strict OpenAI-Codex credentials are unavailable")
+    client = _create_openai_client(
+        api_key=credential,
+        base_url=_CODEX_AUX_BASE_URL,
+        default_headers=_codex_cloudflare_headers(credential),
+        max_retries=0,
+    )
+    return StrictAuxiliaryTransportCapability(
+        provider="openai-codex",
+        model=normalized_model,
+        runtime="openai_codex_responses",
+        https_origins=(_STRICT_CODEX_ORIGIN,),
+        _client=client,
+        _seal=_STRICT_CAPABILITY_SEAL,
+    )
+
+
+def _strict_text_messages(messages: Any) -> List[Dict[str, str]]:
+    if not isinstance(messages, list) or not messages:
+        raise StrictAuxiliaryTransportError("strict auxiliary messages must be a non-empty text-only list")
+    clean: List[Dict[str, str]] = []
+    for message in messages:
+        if not isinstance(message, dict) or set(message) != {"role", "content"}:
+            raise StrictAuxiliaryTransportError("strict auxiliary messages must be text-only without tools")
+        role = message.get("role")
+        content = message.get("content")
+        if role not in {"system", "developer", "user", "assistant"} or not isinstance(content, str):
+            raise StrictAuxiliaryTransportError("strict auxiliary messages must be text-only without tools")
+        clean.append({"role": role, "content": content})
+    return clean
+
+
+def call_strict_auxiliary(
+    *,
+    capability: StrictAuxiliaryTransportCapability,
+    expected_origin: str,
+    provider: str,
+    model: str,
+    messages: list,
+    timeout: Optional[float] = None,
+    tools: Optional[list] = None,
+    provider_retrieval: bool = False,
+) -> Any:
+    """Perform exactly one strict OpenAI/Codex SDK create dispatch.
+
+    There is deliberately no exception recovery in this function.  Transport,
+    payment, authentication, connection, and model errors escape after the
+    sole dispatch and cannot reach ``call_llm``'s retries or fallback chain.
+    """
+    if not isinstance(capability, StrictAuxiliaryTransportCapability) or capability._seal is not _STRICT_CAPABILITY_SEAL:
+        raise StrictAuxiliaryTransportError("strict auxiliary capability is invalid")
+    requested_provider = str(provider or "").strip().lower()
+    if requested_provider == "codex":
+        requested_provider = "openai-codex"
+    try:
+        requested_model = _strict_normalize_model(requested_provider, model)
+        origin = _strict_https_origin(expected_origin)
+    except StrictAuxiliaryTransportError as exc:
+        raise StrictAuxiliaryTransportError("request does not match strict auxiliary capability") from exc
+    if (
+        requested_provider != capability.provider
+        or requested_model != capability.model
+        or origin not in capability.https_origins
+    ):
+        raise StrictAuxiliaryTransportError("request does not match strict auxiliary capability")
+    if tools or provider_retrieval:
+        raise StrictAuxiliaryTransportError("tools and provider retrieval are forbidden on strict auxiliary transport")
+    clean_messages = _strict_text_messages(messages)
+    client_origin = _strict_client_origin(capability._client)
+    if client_origin != origin:
+        raise StrictAuxiliaryTransportError("strict auxiliary client origin does not match capability")
+
+    request: Dict[str, Any] = {"model": capability.model}
+    if timeout is not None:
+        if not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise StrictAuxiliaryTransportError("strict auxiliary timeout must be positive")
+        request["timeout"] = timeout
+    if capability.runtime == "openai_chat_completions":
+        request["messages"] = clean_messages
+        response = capability._client.chat.completions.create(**request)
+    elif capability.runtime == "openai_codex_responses":
+        instructions = "You are a helpful assistant."
+        codex_input: List[Dict[str, str]] = []
+        for message in clean_messages:
+            if message["role"] in {"system", "developer"}:
+                instructions = message["content"]
+            else:
+                codex_input.append(message)
+        request.update({
+            "instructions": instructions,
+            "input": codex_input or [{"role": "user", "content": ""}],
+            "store": False,
+        })
+        response = capability._client.responses.create(**request)
+    else:
+        raise StrictAuxiliaryTransportError("strict auxiliary capability runtime is unsupported")
+
+    response_model = str(_obj_get(response, "model", "") or "").strip()
+    if response_model != capability.model:
+        raise StrictAuxiliaryTransportError(
+            "strict auxiliary response model does not match the requested model"
+        )
+    return response
 
 
 def _codex_cloudflare_headers(access_token: str) -> Dict[str, str]:
