@@ -773,6 +773,28 @@ def test_generation_teardown_uses_pinned_home_after_runtime_home_changes(
     sp._release_owner_lease_handle(lease)
 
 
+def test_reservation_handoff_closes_after_worker_baseexception(tmp_path, monkeypatch):
+    from cron import scheduler_provider as sp
+
+    provider = object()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: provider)
+    assert sp.resolve_owned_cron_scheduler("gateway", config={}) is provider
+    assert sp.publish_cron_scheduler_generation(provider)
+    reservation = sp.reserve_active_cron_scheduler()
+    assert reservation is not None
+    handoff = sp.CronSchedulerReservationHandoff(reservation)
+
+    with pytest.raises(SystemExit, match="worker failed"):
+        handoff.run(
+            lambda _reservation: (_ for _ in ()).throw(SystemExit("worker failed"))
+        )
+
+    assert sp.stop_accepting_cron_scheduler_callbacks(provider)
+    assert sp.drain_cron_scheduler_callbacks(provider, 0.1)
+    assert sp.release_cron_scheduler_ownership(provider)
+
+
 @pytest.mark.asyncio
 async def test_desktop_lifespan_stops_scheduler_even_when_pty_close_system_exits(
     monkeypatch,

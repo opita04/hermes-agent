@@ -11869,7 +11869,8 @@ def _fire_cron_job_for_profile(
     Scope both cron storage and the runtime Hermes home so the job's store,
     config, credentials, scripts, skills, and output all belong to the selected
     profile. Runs with no live adapters; delivery falls back to the per-platform
-    send path.
+    send path. A supplied reservation remains caller-owned; this function owns
+    and closes only reservations that it acquires itself.
     """
     _profile_name, home = _cron_profile_home(profile)
     from cron import jobs as cron_jobs
@@ -11879,12 +11880,22 @@ def _fire_cron_job_for_profile(
         set_hermes_home_override,
     )
 
+    owns_reservation = scheduler_reservation is None
     reservation = scheduler_reservation or reserve_active_cron_scheduler(home=home)
     if reservation is None:
         return False
     token = set_hermes_home_override(str(home))
     try:
-        with reservation, cron_jobs.use_cron_store(home):
+        if owns_reservation:
+            with reservation, cron_jobs.use_cron_store(home):
+                return bool(
+                    reservation.invoke(
+                        lambda provider: provider.fire_due(
+                            job_id, adapters=None, loop=None
+                        )
+                    )
+                )
+        with cron_jobs.use_cron_store(home):
             return bool(
                 reservation.invoke(
                     lambda provider: provider.fire_due(
@@ -11951,24 +11962,31 @@ async def cron_fire_webhook(request: Request):
     # stale/non-owner Desktop process fails closed instead of constructing a
     # fresh unowned provider.
     _profile_name, fire_home = _cron_profile_home(profile)
-    from cron.scheduler_provider import reserve_active_cron_scheduler
+    from cron.scheduler_provider import (
+        CronSchedulerReservationHandoff,
+        reserve_active_cron_scheduler,
+    )
 
     scheduler_reservation = reserve_active_cron_scheduler(home=fire_home)
     if scheduler_reservation is None:
         return JSONResponse(
             {"error": "scheduler owner unavailable"}, status_code=503
         )
+    scheduler_handoff = CronSchedulerReservationHandoff(scheduler_reservation)
+    fire_coro = asyncio.to_thread(
+        scheduler_handoff.run,
+        lambda reservation: _fire_cron_job_for_profile(
+            profile, job_id, reservation
+        ),
+    )
+    task = None
     try:
-        asyncio.create_task(
-            asyncio.to_thread(
-                _fire_cron_job_for_profile,
-                profile,
-                job_id,
-                scheduler_reservation,
-            )
-        )
+        task = asyncio.create_task(fire_coro)
+        task.add_done_callback(scheduler_handoff.abandon_if_pending)
     except BaseException:
-        scheduler_reservation.close()
+        if task is None:
+            fire_coro.close()
+        scheduler_handoff.abandon_if_pending()
         raise
     return JSONResponse({"status": "accepted", "job_id": job_id}, status_code=202)
 

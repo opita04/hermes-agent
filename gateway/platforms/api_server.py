@@ -4386,30 +4386,42 @@ class APIServerAdapter(BasePlatformAdapter):
             if not job_id:
                 return web.json_response({"error": "missing job_id"}, status=400)
 
-            from cron.scheduler_provider import reserve_active_cron_scheduler
+            from cron.scheduler_provider import (
+                CronSchedulerReservationHandoff,
+                reserve_active_cron_scheduler,
+            )
 
             scheduler_reservation = reserve_active_cron_scheduler()
             if scheduler_reservation is None:
                 return web.json_response(
                     {"error": {"code": "scheduler_not_owner"}}, status=503
                 )
+            scheduler_handoff = CronSchedulerReservationHandoff(
+                scheduler_reservation
+            )
 
             loop = asyncio.get_running_loop()
 
             def _fire_owned_generation():
-                with scheduler_reservation:
-                    return scheduler_reservation.invoke(
+                return scheduler_handoff.run(
+                    lambda reservation: reservation.invoke(
                         lambda provider: provider.fire_due(
                             job_id, adapters=None, loop=loop
                         )
                     )
+                )
 
             # The reservation is acquired before queueing, so teardown drains
             # this callback even while the executor has not begun provider code.
+            fire_coro = asyncio.to_thread(_fire_owned_generation)
+            task = None
             try:
-                task = asyncio.create_task(asyncio.to_thread(_fire_owned_generation))
+                task = asyncio.create_task(fire_coro)
+                task.add_done_callback(scheduler_handoff.abandon_if_pending)
             except BaseException:
-                scheduler_reservation.close()
+                if task is None:
+                    fire_coro.close()
+                scheduler_handoff.abandon_if_pending()
                 raise
             reservation["detached"] = True
             task.add_done_callback(
