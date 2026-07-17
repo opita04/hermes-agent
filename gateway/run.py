@@ -1539,20 +1539,10 @@ def _profile_runtime_scope(profile_home: "Path"):
     returns an isolated dict — which is what keeps subprocesses (MCP, kanban)
     from inheriting cross-profile secrets.
     """
-    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    from agent.secret_scope import (
-        build_profile_secret_scope,
-        set_secret_scope,
-        reset_secret_scope,
-    )
+    from agent.secret_scope import exact_profile_environment
 
-    home_token = set_hermes_home_override(str(profile_home))
-    secret_token = set_secret_scope(build_profile_secret_scope(Path(profile_home)))
-    try:
+    with exact_profile_environment(Path(profile_home)):
         yield
-    finally:
-        reset_secret_scope(secret_token)
-        reset_hermes_home_override(home_token)
 
 
 def load_gateway_config_for_runner() -> "GatewayConfig":
@@ -22297,7 +22287,13 @@ def _start_gateway_cron_scheduler_if_owned(runner, stop_event, loop):
         daemon=True,
         name="cron-scheduler",
     )
-    thread.start()
+    try:
+        thread.start()
+    except BaseException:
+        from cron.scheduler_provider import release_cron_scheduler_ownership
+
+        release_cron_scheduler_ownership(provider)
+        raise
     return provider, thread
 
 
@@ -22846,15 +22842,20 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     if cron_provider is not None:
         try:
             cron_provider.stop()
-        except Exception as e:
+        except BaseException as e:
             logger.debug("Cron provider stop() error: %s", e)
-    if cron_thread is not None and not await _await_thread_exit(
+    cron_stopped = cron_thread is None or await _await_thread_exit(
         cron_thread, timeout=_CRON_SHUTDOWN_DRAIN_TIMEOUT
-    ):
+    )
+    if not cron_stopped:
         logger.warning(
             "Cron ticker did not exit within %.0fs of shutdown — an in-flight "
             "delivery may have been dropped.", _CRON_SHUTDOWN_DRAIN_TIMEOUT,
         )
+    elif cron_provider is not None:
+        from cron.scheduler_provider import release_cron_scheduler_ownership
+
+        release_cron_scheduler_ownership(cron_provider)
     await _await_thread_exit(
         housekeeping_thread, timeout=_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT
     )

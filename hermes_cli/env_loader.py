@@ -45,6 +45,9 @@ _SECRET_SOURCES: dict[str, str] = {}
 # in-process cache prevents redundant network calls, but the print, the
 # config re-parse, and the ASCII sanitization sweep still ran every time.
 _APPLIED_HOMES: set[str] = set()
+# Exact-home names last supplied by external sources. Values are deliberately
+# not cached here; names are enough to remove stale process values on refresh.
+_EXTERNAL_NAMES_BY_HOME: dict[str, set[str]] = {}
 
 
 def get_secret_source(env_var: str) -> str | None:
@@ -72,10 +75,19 @@ def reset_secret_source_cache(hermes_home: Path | None = None) -> None:
     """
     if hermes_home is None:
         _APPLIED_HOMES.clear()
+        for names in _EXTERNAL_NAMES_BY_HOME.values():
+            for name in names:
+                os.environ.pop(name, None)
+                _SECRET_SOURCES.pop(name, None)
+        _EXTERNAL_NAMES_BY_HOME.clear()
         return
 
     canonical_home = hermes_home.expanduser().resolve()
-    _APPLIED_HOMES.discard(str(canonical_home))
+    home_key = str(canonical_home)
+    _APPLIED_HOMES.discard(home_key)
+    for name in _EXTERNAL_NAMES_BY_HOME.pop(home_key, set()):
+        os.environ.pop(name, None)
+        _SECRET_SOURCES.pop(name, None)
     from agent.secret_sources.registry import invalidate_caches
 
     invalidate_caches(canonical_home)
@@ -297,6 +309,7 @@ def load_hermes_dotenv(
     *,
     hermes_home: str | os.PathLike | None = None,
     project_env: str | os.PathLike | None = None,
+    strict_external: bool = False,
 ) -> list[Path]:
     """Load Hermes environment files with user config taking precedence.
 
@@ -340,7 +353,7 @@ def load_hermes_dotenv(
         _load_dotenv_with_fallback(project_env_path, override=not loaded)
         loaded.append(project_env_path)
 
-    _apply_external_secret_sources(home_path)
+    _apply_external_secret_sources(home_path, strict=strict_external)
     _apply_managed_env()
 
     return loaded
@@ -378,7 +391,7 @@ def _apply_managed_env() -> None:
     _load_dotenv_with_fallback(managed_env, override=True)
 
 
-def _apply_external_secret_sources(home_path: Path) -> None:
+def _apply_external_secret_sources(home_path: Path, *, strict: bool = False) -> None:
     """Pull secrets from every enabled external source into env.
 
     Runs AFTER dotenv loads so .env values are visible (sources use them
@@ -404,24 +417,38 @@ def _apply_external_secret_sources(home_path: Path) -> None:
     home_key = str(Path(home_path).resolve())
     if home_key in _APPLIED_HOMES:
         return
-    _APPLIED_HOMES.add(home_key)
 
     try:
-        cfg = _load_secrets_config(home_path)
-    except Exception:  # noqa: BLE001 — config errors must not block startup
+        cfg = _load_secrets_config(home_path, strict=strict)
+    except Exception as exc:  # noqa: BLE001 — startup remains fail-open
+        if strict:
+            raise RuntimeError("external secret configuration refresh failed") from exc
+        _APPLIED_HOMES.add(home_key)
         return
     if not cfg:
+        _APPLIED_HOMES.add(home_key)
         return
 
     try:
         from agent.secret_sources.registry import apply_all
-    except ImportError:
+    except ImportError as exc:
+        if strict:
+            raise RuntimeError("external secret source registry unavailable") from exc
+        _APPLIED_HOMES.add(home_key)
         return
 
     try:
         report = apply_all(cfg, home_path)
-    except Exception:  # noqa: BLE001 — belt-and-braces; apply_all shouldn't raise
+    except Exception as exc:  # noqa: BLE001 — startup remains fail-open
+        if strict:
+            raise RuntimeError("external secret refresh failed") from exc
+        _APPLIED_HOMES.add(home_key)
         return
+
+    if strict and any(src.result.error for src in report.sources):
+        raise RuntimeError("external secret refresh reported a source failure")
+
+    _APPLIED_HOMES.add(home_key)
 
     if report.applied_any:
         # Re-run the ASCII sanitization pass: vault values are
@@ -434,6 +461,7 @@ def _apply_external_secret_sources(home_path: Path) -> None:
         # no hint the value came from a vault rather than .env.
         for name, applied in report.provenance.items():
             _SECRET_SOURCES[name] = applied.source
+        _EXTERNAL_NAMES_BY_HOME[home_key] = set(report.provenance)
 
     for src in report.sources:
         if src.applied:
@@ -451,22 +479,32 @@ def _apply_external_secret_sources(home_path: Path) -> None:
         print(f"  Secret sources: {conflict}", file=sys.stderr)
 
 
-def _load_secrets_config(home_path: Path) -> dict:
+def _load_secrets_config(home_path: Path, *, strict: bool = False) -> dict:
     """Read just the ``secrets:`` section out of config.yaml.
 
-    Imported lazily and isolated from the main config loader so a
-    malformed config can't take down dotenv loading entirely.
+    Imported lazily and isolated from the main config loader so a malformed
+    config cannot take down ordinary startup. Strict cron refresh instead
+    propagates parse/shape failures and therefore cannot reuse stale values.
     """
     config_path = home_path / "config.yaml"
     if not config_path.exists():
         return {}
     try:
-        import yaml  # type: ignore
+        import yaml  # type: ignore  # noqa: F401
     except ImportError:
+        if strict:
+            raise
         return {}
     try:
         with open(config_path, "r", encoding="utf-8") as f:
             data = fast_safe_load(f) or {}
+        if not isinstance(data, dict):
+            raise ValueError("config root must be a mapping")
+        secrets = data.get("secrets") or {}
+        if not isinstance(secrets, dict):
+            raise ValueError("secrets section must be a mapping")
+        return secrets
     except Exception:  # noqa: BLE001
+        if strict:
+            raise
         return {}
-    return data.get("secrets") or {}

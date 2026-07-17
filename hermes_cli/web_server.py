@@ -129,7 +129,10 @@ WEB_DIST = Path(os.environ["HERMES_WEB_DIST"]) if "HERMES_WEB_DIST" in os.enviro
 _log = logging.getLogger(__name__)
 _DESKTOP_CRON_SHUTDOWN_TIMEOUT = 65.0
 _desktop_cron_state_lock = threading.Lock()
+_desktop_cron_active_provider: "Any | None" = None
 _desktop_cron_active_thread: "threading.Thread | None" = None
+_desktop_cron_generation = 0
+_desktop_cron_active_generation: "int | None" = None
 
 # ---------------------------------------------------------------------------
 # Per-channel subscriber registry used by /api/pub (PTY-side gateway → dashboard)
@@ -158,8 +161,11 @@ def _start_desktop_cron_ticker(
 def _start_desktop_cron_scheduler_if_owned() -> tuple[
     "Any | None", "threading.Event | None", "threading.Thread | None"
 ]:
-    """Start Desktop's fallback ticker only when it owns automatic dispatch."""
+    """Atomically reserve, start, and publish Desktop cron ownership."""
+    global _desktop_cron_active_generation
+    global _desktop_cron_active_provider
     global _desktop_cron_active_thread
+    global _desktop_cron_generation
     if os.getenv("HERMES_DESKTOP") != "1":
         return None, None, None
 
@@ -172,27 +178,48 @@ def _start_desktop_cron_scheduler_if_owned() -> tuple[
                 "Desktop cron scheduler not started: prior ticker is still active"
             )
             return None, None, None
+        stale_provider = _desktop_cron_active_provider
+        _desktop_cron_active_provider = None
         _desktop_cron_active_thread = None
+        _desktop_cron_active_generation = None
 
-    from cron.scheduler_provider import resolve_owned_cron_scheduler
+        # Hold the state lock through provider resolution and thread.start(). A
+        # second lifespan cannot observe an empty state in either ordering gap.
+        from cron.scheduler_provider import (
+            release_cron_scheduler_ownership,
+            resolve_owned_cron_scheduler,
+        )
 
-    provider = resolve_owned_cron_scheduler("desktop")
-    if provider is None:
-        _log.info("Desktop cron scheduler not started by ownership policy")
-        return None, None, None
+        # A previous bounded stop may have timed out and exited its lifespan.
+        # Once a later caller proves that ticker dead, it owns releasing the
+        # retained exact-home lease before attempting a replacement.
+        if stale_provider is not None:
+            release_cron_scheduler_ownership(stale_provider)
 
-    stop_event = threading.Event()
-    thread = threading.Thread(
-        target=_start_desktop_cron_ticker,
-        args=(stop_event,),
-        kwargs={"provider": provider},
-        daemon=True,
-        name="desktop-cron-ticker",
-    )
-    thread.start()
-    with _desktop_cron_state_lock:
+        provider = resolve_owned_cron_scheduler("desktop")
+        if provider is None:
+            _log.info("Desktop cron scheduler not started by ownership policy")
+            return None, None, None
+
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=_start_desktop_cron_ticker,
+            args=(stop_event,),
+            kwargs={"provider": provider},
+            daemon=True,
+            name="desktop-cron-ticker",
+        )
+        _desktop_cron_generation += 1
+        generation = _desktop_cron_generation
+        try:
+            thread.start()
+        except BaseException:
+            release_cron_scheduler_ownership(provider)
+            raise
+        _desktop_cron_active_provider = provider
         _desktop_cron_active_thread = thread
-    return provider, stop_event, thread
+        _desktop_cron_active_generation = generation
+        return provider, stop_event, thread
 
 
 async def _stop_desktop_cron_scheduler(
@@ -203,11 +230,20 @@ async def _stop_desktop_cron_scheduler(
     timeout: float = _DESKTOP_CRON_SHUTDOWN_TIMEOUT,
 ) -> bool:
     """Stop Desktop cron and cooperatively await bounded thread teardown."""
+    global _desktop_cron_active_generation
+    global _desktop_cron_active_provider
     global _desktop_cron_active_thread
+    with _desktop_cron_state_lock:
+        generation = (
+            _desktop_cron_active_generation
+            if _desktop_cron_active_thread is thread
+            else None
+        )
+
     stop_event.set()
     try:
         provider.stop()
-    except Exception as exc:  # noqa: BLE001 — still drain the thread
+    except BaseException as exc:  # noqa: BLE001 — join must always be attempted
         _log.debug("Desktop cron provider stop() error: %s", exc)
 
     loop = asyncio.get_running_loop()
@@ -215,8 +251,17 @@ async def _stop_desktop_cron_scheduler(
     stopped = not thread.is_alive()
     if stopped:
         with _desktop_cron_state_lock:
-            if _desktop_cron_active_thread is thread:
+            if (
+                generation is not None
+                and _desktop_cron_active_generation == generation
+                and _desktop_cron_active_thread is thread
+            ):
+                _desktop_cron_active_provider = None
                 _desktop_cron_active_thread = None
+                _desktop_cron_active_generation = None
+        from cron.scheduler_provider import release_cron_scheduler_ownership
+
+        release_cron_scheduler_ownership(provider)
     if not stopped:
         _log.warning(
             "Desktop cron ticker did not exit within %.0fs of shutdown; "
