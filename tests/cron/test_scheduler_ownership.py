@@ -21,19 +21,21 @@ def _reset_scheduler_owner_state():
     from hermes_cli import web_server
 
     with scheduler_provider._OWNER_LEASES_LOCK:
-        leases = list(scheduler_provider._OWNER_LEASES.values())
+        generations = list(scheduler_provider._OWNER_LEASES.values())
         scheduler_provider._OWNER_LEASES.clear()
-    for lease in leases:
-        scheduler_provider._release_owner_lease_handle(lease)
+        scheduler_provider._ACTIVE_GENERATIONS.clear()
+    for generation in generations:
+        scheduler_provider._release_owner_lease_handle(generation.lease)
     web_server._desktop_cron_active_provider = None
     web_server._desktop_cron_active_thread = None
     web_server._desktop_cron_active_generation = None
     yield
     with scheduler_provider._OWNER_LEASES_LOCK:
-        leases = list(scheduler_provider._OWNER_LEASES.values())
+        generations = list(scheduler_provider._OWNER_LEASES.values())
         scheduler_provider._OWNER_LEASES.clear()
-    for lease in leases:
-        scheduler_provider._release_owner_lease_handle(lease)
+        scheduler_provider._ACTIVE_GENERATIONS.clear()
+    for generation in generations:
+        scheduler_provider._release_owner_lease_handle(generation.lease)
     web_server._desktop_cron_active_provider = None
     web_server._desktop_cron_active_thread = None
     web_server._desktop_cron_active_generation = None
@@ -117,6 +119,66 @@ def test_owner_file_errors_fail_closed(tmp_path, monkeypatch, body):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
     assert resolve_cron_scheduler_owner() is None
+
+
+def test_owner_file_expands_env_and_returns_deeply_immutable_artifact(
+    tmp_path, monkeypatch
+):
+    from cron.scheduler_provider import _read_scheduler_owner_config_strict
+
+    _write_config(
+        tmp_path,
+        "cron:\n  scheduler_owner: ${OWNER}\n  nested:\n    values: [one]\n",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("OWNER", "desktop")
+
+    artifact = _read_scheduler_owner_config_strict()
+    assert artifact is not None
+    assert artifact.owner == "desktop"
+    with pytest.raises(TypeError):
+        artifact.cron["scheduler_owner"] = "gateway"
+    with pytest.raises(TypeError):
+        artifact.cron["nested"]["values"][0] = "changed"
+
+
+def test_unresolved_owner_template_and_duplicate_keys_fail_closed(
+    tmp_path, monkeypatch, caplog
+):
+    from cron.scheduler_provider import resolve_cron_scheduler_owner
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("OWNER_SECRET_VALUE", raising=False)
+    _write_config(tmp_path, "cron:\n  scheduler_owner: ${OWNER_SECRET_VALUE}\n")
+    assert resolve_cron_scheduler_owner() is None
+    assert "OWNER_SECRET_VALUE" not in caplog.text
+
+    _write_config(
+        tmp_path,
+        "cron:\n  scheduler_owner: gateway\n  scheduler_owner: desktop\n",
+    )
+    assert resolve_cron_scheduler_owner() is None
+
+
+def test_managed_owner_expands_separately_and_wins(tmp_path, monkeypatch):
+    from cron.scheduler_provider import _read_scheduler_owner_config_strict
+
+    home = tmp_path / "home"
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    _write_config(home, "cron:\n  scheduler_owner: ${USER_OWNER}\n")
+    (managed / "config.yaml").write_text(
+        "cron:\n  scheduler_owner: ${MANAGED_OWNER}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.setenv("USER_OWNER", "desktop")
+    monkeypatch.setenv("MANAGED_OWNER", "gateway")
+
+    artifact = _read_scheduler_owner_config_strict()
+    assert artifact is not None
+    assert artifact.owner == "gateway"
+    assert artifact.omitted is False
 
 
 def test_named_profile_reads_its_registry_not_default_registry(tmp_path, monkeypatch):
@@ -278,6 +340,9 @@ def test_two_desktop_callers_atomically_admit_one_provider_and_thread(monkeypatc
     real_thread = threading.Thread
     monkeypatch.setenv("HERMES_DESKTOP", "1")
     monkeypatch.setattr(scheduler_provider, "resolve_owned_cron_scheduler", resolve)
+    monkeypatch.setattr(
+        scheduler_provider, "publish_cron_scheduler_generation", lambda provider: True
+    )
     monkeypatch.setattr(web_server.threading, "Thread", LiveThread)
 
     barrier = threading.Barrier(3)
@@ -420,6 +485,9 @@ def test_desktop_admission_recovers_timed_out_owner_after_thread_dies(monkeypatc
         scheduler_provider,
         "resolve_owned_cron_scheduler",
         lambda owner: replacement,
+    )
+    monkeypatch.setattr(
+        scheduler_provider, "publish_cron_scheduler_generation", lambda provider: True
     )
     monkeypatch.setattr(web_server.threading, "Thread", _RecordingThread)
     _RecordingThread.instances.clear()
@@ -577,3 +645,239 @@ sys.stdin.readline()
         check=True,
     )
     assert (tmp_path / "recovery.outcome").read_text(encoding="utf-8") == "ADMITTED"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX subprocess lease regression")
+@pytest.mark.parametrize("owner", ["gateway", "desktop"])
+def test_explicit_owner_same_runtime_process_generations_contend(tmp_path, owner):
+    """Explicit policy never bypasses the exact-home OS lease."""
+    repo = os.fspath(Path(__file__).resolve().parents[2])
+    home = tmp_path / owner
+    _write_config(home, f"cron:\n  scheduler_owner: {owner}\n")
+    child = r'''
+import sys
+from pathlib import Path
+from cron.scheduler_provider import resolve_owned_cron_scheduler
+provider = resolve_owned_cron_scheduler(sys.argv[1])
+Path(sys.argv[2]).write_text("ADMITTED" if provider else "REJECTED", encoding="utf-8")
+sys.stdin.readline()
+'''
+    env = os.environ.copy()
+    env["HERMES_HOME"] = str(home)
+    env["PYTHONPATH"] = repo
+    outcomes = [tmp_path / f"{owner}-{index}.out" for index in range(2)]
+    processes = [
+        subprocess.Popen(
+            [sys.executable, "-c", child, owner, str(outcome)],
+            cwd=repo,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for outcome in outcomes
+    ]
+    try:
+        deadline = time.monotonic() + 30
+        while not all(path.exists() for path in outcomes):
+            if time.monotonic() >= deadline:
+                pytest.fail("explicit owner children did not publish outcomes")
+            time.sleep(0.01)
+        assert sorted(path.read_text(encoding="utf-8") for path in outcomes) == [
+            "ADMITTED",
+            "REJECTED",
+        ]
+    finally:
+        for process in processes:
+            process.kill()
+        for process in processes:
+            process.communicate(timeout=10)
+
+
+def test_reserved_callback_is_rejected_at_pause_before_provider_invocation(
+    tmp_path, monkeypatch
+):
+    """Handoff drains a queued reservation and fences provider invocation."""
+    from cron import scheduler_provider as sp
+
+    invoked = []
+    old_provider = object()
+    new_provider = object()
+    providers = iter((old_provider, new_provider))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: next(providers))
+
+    assert sp.resolve_owned_cron_scheduler("gateway", config={}) is old_provider
+    assert sp.publish_cron_scheduler_generation(old_provider)
+    reservation = sp.reserve_active_cron_scheduler()
+    assert reservation is not None
+
+    paused = threading.Event()
+    resume = threading.Event()
+    result = []
+
+    def queued_callback():
+        paused.set()
+        assert resume.wait(timeout=5)
+        try:
+            reservation.invoke(lambda provider: invoked.append(provider))
+        except RuntimeError:
+            result.append("rejected")
+        finally:
+            reservation.close()
+
+    worker = threading.Thread(target=queued_callback)
+    worker.start()
+    assert paused.wait(timeout=5)
+    assert sp.stop_accepting_cron_scheduler_callbacks(old_provider)
+    assert not sp.drain_cron_scheduler_callbacks(old_provider, 0.01)
+    # The replacement cannot acquire while the old lease + reservation remain.
+    assert sp.resolve_owned_cron_scheduler("gateway", config={}) is None
+
+    resume.set()
+    worker.join(timeout=5)
+    assert result == ["rejected"]
+    assert invoked == []
+    assert sp.drain_cron_scheduler_callbacks(old_provider, 1)
+    assert sp.release_cron_scheduler_ownership(old_provider)
+
+    assert sp.resolve_owned_cron_scheduler("gateway", config={}) is new_provider
+    assert sp.publish_cron_scheduler_generation(new_provider)
+    assert sp.release_cron_scheduler_ownership(new_provider)
+
+
+def test_generation_teardown_uses_pinned_home_after_runtime_home_changes(
+    tmp_path, monkeypatch
+):
+    from cron import scheduler_provider as sp
+
+    home_a = tmp_path / "a"
+    home_b = tmp_path / "b"
+    provider = object()
+    monkeypatch.setenv("HERMES_HOME", str(home_a))
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: provider)
+    assert sp.resolve_owned_cron_scheduler("gateway", config={}) is provider
+    assert sp.publish_cron_scheduler_generation(provider)
+
+    monkeypatch.setenv("HERMES_HOME", str(home_b))
+    assert sp.reserve_active_cron_scheduler() is None
+    reservation = sp.reserve_active_cron_scheduler(home=home_a)
+    assert reservation is not None
+    reservation.close()
+    assert sp.stop_accepting_cron_scheduler_callbacks(provider)
+    assert sp.release_cron_scheduler_ownership(provider)
+    assert sp.reserve_active_cron_scheduler(home=home_a) is None
+    lease = sp._acquire_scheduler_owner_lease(home_a)
+    assert lease is not None
+    sp._release_owner_lease_handle(lease)
+
+
+@pytest.mark.asyncio
+async def test_desktop_lifespan_stops_scheduler_even_when_pty_close_system_exits(
+    monkeypatch,
+):
+    from hermes_cli import web_server
+
+    provider = object()
+    stop_event = threading.Event()
+    thread = object()
+    stopped = []
+
+    async def reaper(_registry):
+        await asyncio.Event().wait()
+
+    async def close_all():
+        raise SystemExit("pty close failed")
+
+    async def stop(*args):
+        stopped.append(args)
+        return True
+
+    monkeypatch.setattr(
+        web_server,
+        "_start_desktop_cron_scheduler_if_owned",
+        lambda: (provider, stop_event, thread),
+    )
+    monkeypatch.setattr(web_server, "run_reaper", reaper)
+    monkeypatch.setattr(web_server.PTY_REGISTRY, "close_all", close_all)
+    monkeypatch.setattr(web_server, "_stop_desktop_cron_scheduler", stop)
+
+    lifespan = web_server._lifespan(SimpleNamespace(state=SimpleNamespace()))
+    await lifespan.__aenter__()
+    with pytest.raises(SystemExit, match="pty close failed"):
+        await lifespan.__aexit__(None, None, None)
+    assert stopped == [(provider, stop_event, thread)]
+
+
+@pytest.mark.asyncio
+async def test_gateway_teardown_joins_and_releases_after_provider_baseexception(
+    monkeypatch,
+):
+    from cron import scheduler_provider as sp
+    from gateway import run as gateway_run
+
+    events = []
+
+    class Provider:
+        def stop(self):
+            events.append("stop")
+            raise SystemExit("provider failed")
+
+    class DeadThread:
+        def is_alive(self):
+            events.append("is_alive")
+            return False
+
+    monkeypatch.setattr(sp, "stop_accepting_cron_scheduler_callbacks", lambda p: events.append("fenced"))
+    monkeypatch.setattr(sp, "drain_cron_scheduler_callbacks", lambda p, timeout: events.append("drained") or True)
+    monkeypatch.setattr(sp, "release_cron_scheduler_ownership", lambda p: events.append("released") or True)
+    stop_event = threading.Event()
+    await gateway_run._teardown_gateway_cron_scheduler(
+        Provider(), DeadThread(), stop_event, DeadThread()
+    )
+    assert stop_event.is_set()
+    assert events[0:2] == ["fenced", "stop"]
+    assert "is_alive" in events
+    assert "drained" in events
+    assert "released" in events
+    assert events.index("drained") < events.index("released")
+
+
+@pytest.mark.asyncio
+async def test_gateway_teardown_finishes_scheduler_cleanup_before_propagating_cancel(
+    monkeypatch,
+):
+    from cron import scheduler_provider as sp
+    from gateway import run as gateway_run
+
+    release_wait = asyncio.Event()
+    events = []
+
+    async def wait_for_thread(thread, timeout, poll=0.1):
+        events.append(("join", thread))
+        await release_wait.wait()
+        return True
+
+    class Provider:
+        def stop(self):
+            events.append("stop")
+
+    monkeypatch.setattr(gateway_run, "_await_thread_exit", wait_for_thread)
+    monkeypatch.setattr(sp, "stop_accepting_cron_scheduler_callbacks", lambda p: events.append("fenced"))
+    monkeypatch.setattr(sp, "drain_cron_scheduler_callbacks", lambda p, timeout: events.append("drained") or True)
+    monkeypatch.setattr(sp, "release_cron_scheduler_ownership", lambda p: events.append("released") or True)
+
+    task = asyncio.create_task(
+        gateway_run._teardown_gateway_cron_scheduler(
+            Provider(), "cron-thread", threading.Event(), "housekeeping-thread"
+        )
+    )
+    await asyncio.sleep(0)
+    task.cancel()
+    release_wait.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "drained" in events
+    assert "released" in events
+    assert ("join", "housekeeping-thread") in events

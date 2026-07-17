@@ -116,17 +116,38 @@ def test_unknown_job_200_gone(monkeypatch):
         client.close()
 
 
-def test_valid_token_accepts_and_fires(monkeypatch):
-    """Valid token + known job -> 202 and fire_due invoked for the resolved
-    profile."""
+def test_valid_token_accepts_and_fires(tmp_path, monkeypatch):
+    """Valid token + known job is fenced to the active owned generation."""
     fired = []
+    from cron import scheduler_provider as sp
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    provider = object()
+    owner_home = tmp_path / "default"
+    monkeypatch.setattr(
+        web_server, "_cron_profile_home", lambda profile: (profile, owner_home)
+    )
+    owner_token = set_hermes_home_override(str(owner_home))
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: provider)
+    try:
+        assert sp.resolve_owned_cron_scheduler("gateway", config={}) is provider
+        assert sp.publish_cron_scheduler_generation(provider)
+    finally:
+        reset_hermes_home_override(owner_token)
     monkeypatch.setattr(
         "plugins.cron_providers.chronos.verify.get_fire_verifier",
         lambda: (lambda **kw: {"purpose": "cron_fire", "aud": "agent:x"}),
     )
     monkeypatch.setattr(web_server, "_find_cron_job_profile", lambda jid: "default")
-    monkeypatch.setattr(web_server, "_fire_cron_job_for_profile",
-                        lambda p, j: fired.append((p, j)) or True)
+
+    def record_fire(profile, job_id, reservation):
+        try:
+            fired.append((profile, job_id))
+            return True
+        finally:
+            reservation.close()
+
+    monkeypatch.setattr(web_server, "_fire_cron_job_for_profile", record_fire)
 
     client, pa, ph = _client(auth_required=False)
     try:
@@ -138,5 +159,8 @@ def test_valid_token_accepts_and_fires(monkeypatch):
     finally:
         _restore(pa, ph)
         client.close()
+        sp.stop_accepting_cron_scheduler_callbacks(provider)
+        assert sp.drain_cron_scheduler_callbacks(provider, 2)
+        assert sp.release_cron_scheduler_ownership(provider)
     # background task ran the fire for the resolved profile
     assert fired == [("default", "j1")]

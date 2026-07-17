@@ -38,6 +38,28 @@ def adapter():
     return _make_adapter()
 
 
+@pytest.fixture
+def activate_provider(tmp_path, monkeypatch):
+    from cron import scheduler_provider as sp
+
+    active = []
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    def activate(provider):
+        monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: provider)
+        owned = sp.resolve_owned_cron_scheduler("gateway", config={})
+        assert owned is provider
+        assert sp.publish_cron_scheduler_generation(provider)
+        active.append(provider)
+        return provider
+
+    yield activate
+    for provider in active:
+        sp.stop_accepting_cron_scheduler_callbacks(provider)
+        sp.drain_cron_scheduler_callbacks(provider, 2)
+        sp.release_cron_scheduler_ownership(provider)
+
+
 class _SpyProvider:
     """Records fire_due calls; stands in for the resolved provider."""
 
@@ -50,10 +72,9 @@ class _SpyProvider:
 
 
 @pytest.mark.asyncio
-async def test_valid_token_accepts_and_fires(adapter, monkeypatch):
-    """Valid NAS-JWT + {job_id} → 202 and fire_due invoked with that id."""
-    spy = _SpyProvider()
-    monkeypatch.setattr("cron.scheduler_provider.resolve_cron_scheduler", lambda: spy)
+async def test_valid_token_accepts_and_fires(adapter, activate_provider, monkeypatch):
+    """Valid NAS-JWT + {job_id} → 202 on the active owned generation."""
+    spy = activate_provider(_SpyProvider())
     # verifier returns claims (valid token)
     monkeypatch.setattr(
         "plugins.cron_providers.chronos.verify.get_fire_verifier",
@@ -137,7 +158,9 @@ async def test_valid_token_refuses_during_gateway_drain(adapter, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_valid_fire_reservation_blocks_drain_before_body_and_task(adapter, monkeypatch):
+async def test_valid_fire_reservation_blocks_drain_before_body_and_task(
+    adapter, activate_provider, monkeypatch
+):
     runner = SimpleNamespace(_draining=False, _external_drain_active=False)
     body_started = asyncio.Event()
     release_body = asyncio.Event()
@@ -157,7 +180,7 @@ async def test_valid_fire_reservation_blocks_drain_before_body_and_task(adapter,
         await release_body.wait()
         return await original_json(request)
 
-    monkeypatch.setattr("cron.scheduler_provider.resolve_cron_scheduler", BlockingProvider)
+    activate_provider(BlockingProvider())
     monkeypatch.setattr(
         "plugins.cron_providers.chronos.verify.get_fire_verifier",
         lambda: (lambda **kw: {"purpose": "cron_fire"}),
@@ -211,11 +234,11 @@ async def test_missing_job_id_400(adapter, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fire_does_not_require_api_server_key(adapter, monkeypatch):
-    """The fire endpoint must NOT gate on API_SERVER_KEY — auth is the NAS-JWT.
-    A request with NO API key header but a valid fire token still succeeds."""
-    spy = _SpyProvider()
-    monkeypatch.setattr("cron.scheduler_provider.resolve_cron_scheduler", lambda: spy)
+async def test_fire_does_not_require_api_server_key(
+    adapter, activate_provider, monkeypatch
+):
+    """The fire JWT, not API_SERVER_KEY, authenticates an owned callback."""
+    spy = activate_provider(_SpyProvider())
     monkeypatch.setattr(
         "plugins.cron_providers.chronos.verify.get_fire_verifier",
         lambda: (lambda **kw: {"purpose": "cron_fire"}),

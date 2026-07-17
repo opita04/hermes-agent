@@ -22289,7 +22289,16 @@ def _start_gateway_cron_scheduler_if_owned(runner, stop_event, loop):
     )
     try:
         thread.start()
+        from cron.scheduler_provider import publish_cron_scheduler_generation
+
+        if not publish_cron_scheduler_generation(provider):
+            raise RuntimeError("Cron scheduler generation publication failed")
     except BaseException:
+        stop_event.set()
+        try:
+            provider.stop()
+        except BaseException:
+            pass
         from cron.scheduler_provider import release_cron_scheduler_ownership
 
         release_cron_scheduler_ownership(provider)
@@ -22337,6 +22346,85 @@ async def _await_thread_exit(
     while thread.is_alive() and asyncio.get_running_loop().time() < deadline:
         await asyncio.sleep(poll)
     return not thread.is_alive()
+
+
+async def _teardown_gateway_cron_scheduler(
+    cron_provider,
+    cron_thread,
+    cron_stop: threading.Event,
+    housekeeping_thread: Optional[threading.Thread],
+) -> None:
+    """Cancellation-resistant, independently attempted scheduler teardown."""
+    from cron.scheduler_provider import (
+        drain_cron_scheduler_callbacks,
+        release_cron_scheduler_ownership,
+        stop_accepting_cron_scheduler_callbacks,
+    )
+
+    if cron_provider is not None:
+        stop_accepting_cron_scheduler_callbacks(cron_provider)
+    cron_stop.set()
+    if cron_provider is not None:
+        try:
+            cron_provider.stop()
+        except BaseException as exc:  # noqa: BLE001 — join/drain still mandatory
+            logger.debug("Cron provider stop() error: %s", exc)
+
+    cancelled = None
+    cron_stopped = cron_thread is None
+    try:
+        wait_task = asyncio.create_task(
+            _await_thread_exit(cron_thread, timeout=_CRON_SHUTDOWN_DRAIN_TIMEOUT)
+        )
+        try:
+            cron_stopped = bool(await asyncio.shield(wait_task))
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            cron_stopped = bool(await wait_task)
+    except BaseException as exc:  # noqa: BLE001
+        logger.debug("Cron scheduler join error: %s", exc)
+
+    callbacks_drained = cron_provider is None
+    if cron_provider is not None and cron_stopped:
+        loop = asyncio.get_running_loop()
+        drain_future = loop.run_in_executor(
+            None,
+            drain_cron_scheduler_callbacks,
+            cron_provider,
+            _CRON_SHUTDOWN_DRAIN_TIMEOUT,
+        )
+        try:
+            callbacks_drained = bool(await asyncio.shield(drain_future))
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+            callbacks_drained = bool(await drain_future)
+        except BaseException as exc:  # noqa: BLE001
+            logger.debug("Cron scheduler callback drain error: %s", exc)
+
+    if cron_stopped and callbacks_drained and cron_provider is not None:
+        release_cron_scheduler_ownership(cron_provider)
+    elif cron_provider is not None:
+        logger.warning(
+            "Cron scheduler did not fully stop and drain within %.0fs; "
+            "ownership remains reserved until process exit.",
+            _CRON_SHUTDOWN_DRAIN_TIMEOUT,
+        )
+
+    # Housekeeping is independent: always make its join attempt as well.
+    try:
+        await _await_thread_exit(
+            housekeeping_thread, timeout=_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT
+        )
+    except asyncio.CancelledError as exc:
+        cancelled = cancelled or exc
+        await _await_thread_exit(
+            housekeeping_thread, timeout=_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT
+        )
+    except BaseException as exc:  # noqa: BLE001
+        logger.debug("Gateway housekeeping join error: %s", exc)
+
+    if cancelled is not None:
+        raise cancelled
 
 
 async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False, verbosity: Optional[int] = 0) -> bool:
@@ -22795,27 +22883,33 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         runner, cron_stop, asyncio.get_running_loop()
     )
 
-    # Gateway-only periodic housekeeping (channel dir, cache cleanup, paste
-    # sweep, curator) — runs independently of which cron provider is active.
-    # Shares cron_stop as the shutdown signal.
-    housekeeping_thread = threading.Thread(
-        target=_start_gateway_housekeeping,
-        args=(cron_stop,),
-        kwargs={"adapters": runner.adapters, "loop": asyncio.get_running_loop()},
-        daemon=True,
-        name="gateway-housekeeping",
-    )
-    housekeeping_thread.start()
+    housekeeping_thread = None
+    try:
+        # Gateway-only periodic housekeeping (channel dir, cache cleanup, paste
+        # sweep, curator) — independent from scheduler ownership.
+        housekeeping_thread = threading.Thread(
+            target=_start_gateway_housekeeping,
+            args=(cron_stop,),
+            kwargs={"adapters": runner.adapters, "loop": asyncio.get_running_loop()},
+            daemon=True,
+            name="gateway-housekeeping",
+        )
+        housekeeping_thread.start()
 
-    # READY is emitted only after adapters, cron, and housekeeping have all
-    # reached their running boundary. Missing config/systemd runtime state
-    # leaves the watchdog disabled without changing gateway behavior.
-    start_watchdog = getattr(runner, "_start_systemd_watchdog", None)
-    if callable(start_watchdog):
-        start_watchdog()
+        # READY is emitted only after adapters, cron, and housekeeping have all
+        # reached their running boundary. Missing config/systemd runtime state
+        # leaves the watchdog disabled without changing gateway behavior.
+        start_watchdog = getattr(runner, "_start_systemd_watchdog", None)
+        if callable(start_watchdog):
+            start_watchdog()
 
-    # Wait for shutdown
-    await runner.wait_for_shutdown()
+        # Every exit from wait_for_shutdown (normal, exception, cancellation,
+        # SystemExit) crosses the scheduler teardown finally below.
+        await runner.wait_for_shutdown()
+    finally:
+        await _teardown_gateway_cron_scheduler(
+            cron_provider, cron_thread, cron_stop, housekeeping_thread
+        )
 
     try:
         from hermes_cli.nous_auth_keepalive import stop_nous_auth_keepalive
@@ -22828,37 +22922,6 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         if runner.exit_reason:
             logger.error("Gateway exiting with failure: %s", runner.exit_reason)
         return False
-    
-    # Stop cron scheduler + housekeeping cleanly.
-    #
-    # These MUST be awaited cooperatively, not join()ed. A cron delivery in
-    # flight when the gateway restarts is a coroutine scheduled onto THIS event
-    # loop (safe_schedule_threadsafe); the ticker thread is blocked on its
-    # future.result(). A synchronous cron_thread.join() would block the loop,
-    # so that delivery could never run — it timed out and the message was
-    # silently dropped (#58818). Awaiting keeps the loop alive so the in-flight
-    # delivery finishes before we tear down.
-    cron_stop.set()
-    if cron_provider is not None:
-        try:
-            cron_provider.stop()
-        except BaseException as e:
-            logger.debug("Cron provider stop() error: %s", e)
-    cron_stopped = cron_thread is None or await _await_thread_exit(
-        cron_thread, timeout=_CRON_SHUTDOWN_DRAIN_TIMEOUT
-    )
-    if not cron_stopped:
-        logger.warning(
-            "Cron ticker did not exit within %.0fs of shutdown — an in-flight "
-            "delivery may have been dropped.", _CRON_SHUTDOWN_DRAIN_TIMEOUT,
-        )
-    elif cron_provider is not None:
-        from cron.scheduler_provider import release_cron_scheduler_ownership
-
-        release_cron_scheduler_ownership(cron_provider)
-    await _await_thread_exit(
-        housekeeping_thread, timeout=_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT
-    )
 
     # Stop the planned-stop watcher (daemon=True so this is belt-and-suspenders).
     _planned_stop_watcher_stop.set()
