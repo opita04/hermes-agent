@@ -127,6 +127,9 @@ except ImportError:
 
 WEB_DIST = Path(os.environ["HERMES_WEB_DIST"]) if "HERMES_WEB_DIST" in os.environ else Path(__file__).parent / "web_dist"
 _log = logging.getLogger(__name__)
+_DESKTOP_CRON_SHUTDOWN_TIMEOUT = 65.0
+_desktop_cron_state_lock = threading.Lock()
+_desktop_cron_active_thread: "threading.Thread | None" = None
 
 # ---------------------------------------------------------------------------
 # Per-channel subscriber registry used by /api/pub (PTY-side gateway → dashboard)
@@ -153,18 +156,30 @@ def _start_desktop_cron_ticker(
 
 
 def _start_desktop_cron_scheduler_if_owned() -> tuple[
-    "threading.Event | None", "threading.Thread | None"
+    "Any | None", "threading.Event | None", "threading.Thread | None"
 ]:
     """Start Desktop's fallback ticker only when it owns automatic dispatch."""
+    global _desktop_cron_active_thread
     if os.getenv("HERMES_DESKTOP") != "1":
-        return None, None
+        return None, None, None
+
+    with _desktop_cron_state_lock:
+        if (
+            _desktop_cron_active_thread is not None
+            and _desktop_cron_active_thread.is_alive()
+        ):
+            _log.warning(
+                "Desktop cron scheduler not started: prior ticker is still active"
+            )
+            return None, None, None
+        _desktop_cron_active_thread = None
 
     from cron.scheduler_provider import resolve_owned_cron_scheduler
 
     provider = resolve_owned_cron_scheduler("desktop")
     if provider is None:
         _log.info("Desktop cron scheduler not started by ownership policy")
-        return None, None
+        return None, None, None
 
     stop_event = threading.Event()
     thread = threading.Thread(
@@ -175,7 +190,40 @@ def _start_desktop_cron_scheduler_if_owned() -> tuple[
         name="desktop-cron-ticker",
     )
     thread.start()
-    return stop_event, thread
+    with _desktop_cron_state_lock:
+        _desktop_cron_active_thread = thread
+    return provider, stop_event, thread
+
+
+async def _stop_desktop_cron_scheduler(
+    provider: Any,
+    stop_event: "threading.Event",
+    thread: "threading.Thread",
+    *,
+    timeout: float = _DESKTOP_CRON_SHUTDOWN_TIMEOUT,
+) -> bool:
+    """Stop Desktop cron and cooperatively await bounded thread teardown."""
+    global _desktop_cron_active_thread
+    stop_event.set()
+    try:
+        provider.stop()
+    except Exception as exc:  # noqa: BLE001 — still drain the thread
+        _log.debug("Desktop cron provider stop() error: %s", exc)
+
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, thread.join, timeout)
+    stopped = not thread.is_alive()
+    if stopped:
+        with _desktop_cron_state_lock:
+            if _desktop_cron_active_thread is thread:
+                _desktop_cron_active_thread = None
+    if not stopped:
+        _log.warning(
+            "Desktop cron ticker did not exit within %.0fs of shutdown; "
+            "the old scheduler may remain active until process exit.",
+            timeout,
+        )
+    return stopped
 
 
 def _warm_gateway_module() -> None:
@@ -215,7 +263,7 @@ async def _lifespan(app: "FastAPI"):
 
     # Desktop remains available when the default gateway owns scheduling; an
     # explicit desktop owner preserves the Desktop-only fallback.
-    cron_stop, cron_thread = _start_desktop_cron_scheduler_if_owned()
+    cron_provider, cron_stop, cron_thread = _start_desktop_cron_scheduler_if_owned()
 
     # Reap idle/dead keep-alive PTY sessions in the background (30-min TTL).
     pty_reaper_task = asyncio.create_task(run_reaper(PTY_REGISTRY))
@@ -225,8 +273,14 @@ async def _lifespan(app: "FastAPI"):
     finally:
         pty_reaper_task.cancel()
         await PTY_REGISTRY.close_all()
-        if cron_stop is not None:
-            cron_stop.set()
+        if (
+            cron_provider is not None
+            and cron_stop is not None
+            and cron_thread is not None
+        ):
+            await _stop_desktop_cron_scheduler(
+                cron_provider, cron_stop, cron_thread
+            )
 
 
 def _get_event_state(app: "FastAPI"):

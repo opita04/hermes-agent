@@ -238,6 +238,39 @@ def test_inprocess_cache_hit(monkeypatch, tmp_path):
     assert calls["n"] == 1  # second call served from L1 cache
 
 
+def test_exact_home_invalidation_refetches_and_preserves_other_home(
+    monkeypatch, tmp_path
+):
+    fake_op = tmp_path / "op"
+    fake_op.write_text("")
+    home_a = tmp_path / "profile-a"
+    home_b = tmp_path / "profile-b"
+    calls = {"n": 0}
+
+    def fake_run(*_args, **_kwargs):
+        calls["n"] += 1
+        return _ok(f"v{calls['n']}")
+
+    monkeypatch.setattr(op.subprocess, "run", fake_run)
+
+    def fetch(home):
+        return op.fetch_onepassword_secrets(
+            references={"K": "op://V/I/F"},
+            cache_ttl_seconds=300,
+            binary=fake_op,
+            home_path=home,
+        )[0]
+
+    first_a = fetch(home_a)
+    first_b = fetch(home_b)
+    op.OnePasswordSource().invalidate_cache(home_a)
+    assert fetch(home_b) == first_b
+    refreshed_a = fetch(home_a)
+
+    assert calls["n"] == 3
+    assert refreshed_a != first_a
+
+
 def test_disk_cache_roundtrip_and_no_token_on_disk(monkeypatch, tmp_path):
     fake_op = tmp_path / "op"
     fake_op.write_text("")

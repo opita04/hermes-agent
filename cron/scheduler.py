@@ -2664,8 +2664,9 @@ def _refresh_cron_runtime_secrets() -> None:
     from hermes_cli.env_loader import load_hermes_dotenv, reset_secret_source_cache
 
     with _cron_secret_refresh_lock:
-        reset_secret_source_cache()
-        load_hermes_dotenv(hermes_home=_get_hermes_home())
+        hermes_home = _get_hermes_home()
+        reset_secret_source_cache(hermes_home)
+        load_hermes_dotenv(hermes_home=hermes_home)
 
 
 def run_job(
@@ -3042,11 +3043,10 @@ def run_job(
         # recorded this HERMES_HOME in _APPLIED_HOMES, so a naive reload would
         # re-apply only the .env placeholder and never re-resolve a Bitwarden/
         # BSM-backed secret — leaving cron jobs 401'ing on the placeholder
-        # (#33465). Clearing the cache forces the re-pull; the resolved secret
-        # overrides the placeholder only when secrets.bitwarden.override_existing
-        # is set (mirrors startup), and the Bitwarden value-cache keeps the
-        # forced re-pull off the network. load_hermes_dotenv also handles the
-        # utf-8/latin-1 encoding fallback internally.
+        # (#33465). Exact-home invalidation clears both the env-loader guard
+        # and configured backend L1/L2 entries, so a rotation is fetched on
+        # every scheduled run without flushing another profile's cache.
+        # load_hermes_dotenv also handles the utf-8/latin-1 fallback internally.
         _refresh_cron_runtime_secrets()
 
         delivery_target = _resolve_delivery_target(job)

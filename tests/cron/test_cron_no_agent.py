@@ -211,7 +211,9 @@ def test_run_job_no_agent_success_returns_script_stdout(hermes_env):
     assert "RAM 92% on host" in doc
 
 
-def test_run_job_no_agent_refreshes_external_secrets_before_subprocess(hermes_env):
+def test_run_job_no_agent_refreshes_external_secrets_before_subprocess(
+    hermes_env, monkeypatch
+):
     """Script-only cron must refresh external secrets before building child env."""
     from cron.jobs import create_job
     from cron.scheduler import run_job
@@ -229,22 +231,19 @@ def test_run_job_no_agent_refreshes_external_secrets_before_subprocess(hermes_en
         no_agent=True,
         deliver="local",
     )
-    os.environ.pop("PERSONAL_HUB_CRON_SECRET", None)
+    monkeypatch.delenv("PERSONAL_HUB_CRON_SECRET", raising=False)
 
     def load_secret(**_kwargs):
-        os.environ["PERSONAL_HUB_CRON_SECRET"] = "fresh-per-run"
+        monkeypatch.setenv("PERSONAL_HUB_CRON_SECRET", "fresh-per-run")
 
-    try:
-        with patch("hermes_cli.env_loader.reset_secret_source_cache") as reset, \
-             patch("hermes_cli.env_loader.load_hermes_dotenv", side_effect=load_secret) as load:
-            success, _doc, final_response, error = run_job(job)
-    finally:
-        os.environ.pop("PERSONAL_HUB_CRON_SECRET", None)
+    with patch("hermes_cli.env_loader.reset_secret_source_cache") as reset, \
+         patch("hermes_cli.env_loader.load_hermes_dotenv", side_effect=load_secret) as load:
+        success, _doc, final_response, error = run_job(job)
 
     assert success is True
     assert error is None
     assert final_response == "secret-loaded"
-    reset.assert_called_once_with()
+    reset.assert_called_once_with(hermes_env)
     load.assert_called_once_with(hermes_home=hermes_env)
 
 
