@@ -43,6 +43,8 @@ class TestStrictAuxiliaryPreflight:
         assert capability.runtime == "openai_chat_completions"
         assert capability.https_origins == ("https://api.openai.com",)
         assert capability.supports_provider_retrieval is False
+        assert capability.supports_strict_json_schema is True
+        assert capability.max_output_tokens_parameter == "max_completion_tokens"
         assert capability.max_transport_attempts == 1
         assert "secret" not in repr(capability)
         assert build.call_args.kwargs["max_retries"] == 0
@@ -78,6 +80,37 @@ class TestStrictAuxiliaryPreflight:
             with pytest.raises(StrictAuxiliaryTransportError, match="OPENAI_BASE_URL"):
                 preflight_strict_auxiliary_transport("openai", "gpt-5.4")
         build.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "model",
+        ["future-model", "gpt-4.2", "gpt-4.10", "gpt-50", "text-davinci-003"],
+    )
+    def test_unknown_output_ceiling_parameter_fails_before_client(self, monkeypatch, model):
+        monkeypatch.setenv("OPENAI_API_KEY", "secret")
+        with patch("agent.auxiliary_client._create_openai_client") as build:
+            with pytest.raises(StrictAuxiliaryTransportError, match="output-ceiling"):
+                preflight_strict_auxiliary_transport("openai", model)
+        build.assert_not_called()
+
+    def test_proven_legacy_family_retains_max_tokens(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "secret")
+        client = _client(
+            "https://api.openai.com/v1", response=_chat_response("gpt-4-turbo")
+        )
+        with patch("agent.auxiliary_client._create_openai_client", return_value=client):
+            capability = preflight_strict_auxiliary_transport("openai", "gpt-4-turbo")
+        assert capability.max_output_tokens_parameter == "max_tokens"
+        call_strict_auxiliary(
+            capability=capability,
+            expected_origin="https://api.openai.com",
+            provider="openai",
+            model="gpt-4-turbo",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=4096,
+        )
+        kwargs = client.chat.completions.create.call_args.kwargs
+        assert kwargs["max_tokens"] == 4096
+        assert "max_completion_tokens" not in kwargs
 
     def test_codex_capability_enumerates_responses_recipient(self):
         client = _client("https://chatgpt.com/backend-api/codex")
@@ -321,7 +354,7 @@ class TestStrictAuxiliaryRequestBounds:
             "model": "gpt-5.4",
             "messages": [{"role": "user", "content": "hi"}],
             "timeout": 2.5,
-            "max_tokens": 111,
+            "max_completion_tokens": 111,
             "temperature": 0.2,
             "response_format": response_format,
         }

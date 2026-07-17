@@ -621,6 +621,22 @@ max_concurrent_sessions: null
 # explicitly want one shared "room brain" per group/channel.
 group_sessions_per_user: true
 
+# =============================================================================
+# Plugin Capability Approvals
+# =============================================================================
+# Optional independent approver for high / release-critical plugin capability
+# proposals received through the authenticated gateway relay. The principal is
+# host-owned and must be different from the invoking authenticated principal.
+# Replies are accepted only from this exact platform, chat, and optional thread.
+# Medium / bounded proposals continue to be approved by the invoking operator.
+#
+# approvals:
+#   plugin_second_approver:
+#     principal: "discord:account:123456789"
+#     platform: "discord"
+#     chat_id: "987654321"
+#     thread_id: ""  # optional; empty requires a non-threaded reply
+
 # ─────────────────────────────────────────────────────────────────────────────
 # API Server — per-client model routing
 # ─────────────────────────────────────────────────────────────────────────────

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,8 @@ from gateway.run import GatewayRunner
 from hermes_cli.gateway_plugin_approval import (
     GatewayPluginApprovalCoordinator,
     GatewayPluginDecisionService,
+    GatewaySecondApproverPolicy,
+    second_approver_policy_from_host_config,
 )
 from hermes_cli.invocation_attestation import (
     gateway_transport_attestation,
@@ -71,7 +74,7 @@ async def _start_request(*, timeout: float = 1.0, operation: str = "operation"):
     coordinator = GatewayPluginApprovalCoordinator()
     prompts: asyncio.Queue[str] = asyncio.Queue()
 
-    async def send_prompt(text: str) -> None:
+    async def send_prompt(text: str, _target=None) -> None:
         await prompts.put(text)
 
     source_event = _event("invoke")
@@ -101,7 +104,7 @@ async def _start_request(*, timeout: float = 1.0, operation: str = "operation"):
 @pytest.mark.asyncio
 async def test_authenticated_fake_relay_approve_and_replay_are_one_use():
     coordinator, task, challenge, prompt = await _start_request()
-    assert "Proposal digest:" in prompt
+    assert "Proposal digest (SHA-256):" in prompt
     assert len(challenge) >= 40
 
     assert coordinator.resolve_authenticated_update(
@@ -153,7 +156,7 @@ async def test_sync_plugin_handler_bridges_without_blocking_gateway_loop():
     coordinator = GatewayPluginApprovalCoordinator()
     prompts: asyncio.Queue[str] = asyncio.Queue()
 
-    async def send_prompt(text: str) -> None:
+    async def send_prompt(text: str, _target=None) -> None:
         await prompts.put(text)
 
     event = _event("invoke")
@@ -252,7 +255,7 @@ async def test_concurrent_requests_resolve_only_their_exact_challenges():
     coordinator = GatewayPluginApprovalCoordinator()
     prompts: asyncio.Queue[str] = asyncio.Queue()
 
-    async def send_prompt(text: str) -> None:
+    async def send_prompt(text: str, _target=None) -> None:
         await prompts.put(text)
 
     event = _event("invoke")
@@ -293,3 +296,154 @@ async def test_concurrent_requests_resolve_only_their_exact_challenges():
     assert sum(not isinstance(item, Exception) for item in outcomes) == 1
     assert sum(isinstance(item, PluginApprovalError) for item in outcomes) == 1
     assert sorted(event.decision for event in coordinator.audit_events) == ["approve", "deny"]
+
+
+@pytest.mark.asyncio
+async def test_medium_plugin_flag_is_normalized_and_invoker_may_approve():
+    proposal = replace(_proposal(), risk="medium", distinct_approver_required=True)
+    coordinator = GatewayPluginApprovalCoordinator()
+    prompts: asyncio.Queue[str] = asyncio.Queue()
+
+    async def send_prompt(text: str, target=None) -> None:
+        assert target is None
+        await prompts.put(text)
+
+    source_event = _event("invoke")
+    attestation = gateway_transport_attestation(
+        source=source_event.source, session_id="session-1", profile="work"
+    )
+    service = GatewayPluginDecisionService(
+        coordinator, loop=asyncio.get_running_loop(), send_prompt=send_prompt,
+        timeout_seconds=1,
+    )
+
+    async def request():
+        with invocation_attestation_scope(attestation, operator_decision_service=service):
+            return await _context().arequest_plugin_approval(proposal)
+
+    task = asyncio.create_task(request())
+    prompt = await prompts.get()
+    challenge = re.search(r"/plugin-approval (\S+) approve", prompt).group(1)
+    coordinator.resolve_authenticated_update(
+        _event(f"/plugin-approval {challenge} approve"), session_id="session-1"
+    )
+    approval = await task
+    assert approval.distinct_approver_required is False
+    assert approval.approver_subject == attestation.principal_subject
+
+
+@pytest.mark.asyncio
+async def test_high_uses_configured_distinct_principal_channel_and_safe_prompt():
+    policy = GatewaySecondApproverPolicy(
+        principal_subject="discord:account:reviewer-2", platform="discord",
+        chat_id="review-chat", thread_id="review-thread",
+    )
+    coordinator = GatewayPluginApprovalCoordinator(second_approver=policy)
+    prompts: asyncio.Queue[str] = asyncio.Queue()
+
+    async def send_prompt(text: str, target=None) -> None:
+        assert target is policy
+        await prompts.put(text)
+
+    source_event = _event("invoke")
+    attestation = gateway_transport_attestation(
+        source=source_event.source, session_id="invoking-session", profile="work"
+    )
+    service = GatewayPluginDecisionService(
+        coordinator, loop=asyncio.get_running_loop(), send_prompt=send_prompt,
+        timeout_seconds=1,
+    )
+    proposal = replace(
+        _proposal(), risk="high",
+        egress=("https://user:secret@example.test/path?token=hidden",),
+        route_hash="route-hash", structured_output_mode="strict_json_schema",
+        structured_schema_digest="schema-digest", max_attempts=2,
+        prompt_hash="DO-NOT-DISPLAY-PROMPT-HASH",
+        context_hash="DO-NOT-DISPLAY-CONTEXT-HASH",
+        nonce="DO-NOT-DISPLAY-NONCE",
+    )
+
+    async def request():
+        with invocation_attestation_scope(attestation, operator_decision_service=service):
+            return await _context().arequest_plugin_approval(proposal)
+
+    task = asyncio.create_task(request())
+    prompt = await prompts.get()
+    assert "Risk: high" in prompt
+    assert "Task / run / operation: task / run / operation" in prompt
+    assert "Route / schema: route-hash / strict_json_schema / schema-digest" in prompt
+    assert "Egress: https://example.test" in prompt
+    assert "Evidence authority / plan: evidence / [none]" in prompt
+    assert "Budget / attempts: budget / 2" in prompt
+    assert "Proposal digest (SHA-256):" in prompt
+    assert "secret" not in prompt and "token=hidden" not in prompt
+    assert "/path" not in prompt
+    assert "DO-NOT-DISPLAY" not in prompt
+    challenge = re.search(r"/plugin-approval (\S+) approve", prompt).group(1)
+    coordinator.resolve_authenticated_update(
+        _event(f"/plugin-approval {challenge} approve"), session_id="invoking-session"
+    )
+    coordinator.resolve_authenticated_update(
+        _event(f"/plugin-approval {challenge} approve", user="reviewer-2",
+               chat="wrong-chat", thread="review-thread"),
+        session_id="other-session",
+    )
+    assert not task.done()
+    coordinator.resolve_authenticated_update(
+        _event(f"/plugin-approval {challenge} approve", user="reviewer-2",
+               chat="review-chat", thread="review-thread"),
+        session_id="approver-session",
+    )
+    approval = await asyncio.wait_for(task, timeout=2)
+    assert approval.approver_subject == "discord:account:reviewer-2"
+    assert approval.approver_subject != approval.principal_subject
+    audit = coordinator.audit_events[-1]
+    assert audit.principal_digest != audit.invoking_principal_digest
+
+
+@pytest.mark.asyncio
+async def test_high_without_config_or_with_self_approver_fails_closed():
+    proposal = replace(
+        _proposal(), risk="release-critical", distinct_approver_required=True
+    )
+    event = _event("invoke")
+    attestation = gateway_transport_attestation(
+        source=event.source, session_id="session-1", profile="work"
+    )
+    coordinators = (
+        GatewayPluginApprovalCoordinator(),
+        GatewayPluginApprovalCoordinator(second_approver=GatewaySecondApproverPolicy(
+            principal_subject="discord:account:owner-1", platform="discord",
+            chat_id="chat-1", thread_id="thread-1",
+        )),
+        GatewayPluginApprovalCoordinator(second_approver=GatewaySecondApproverPolicy(
+            principal_subject="slack:account:reviewer-2", platform="slack",
+            chat_id="review-chat",
+        )),
+    )
+    for coordinator in coordinators:
+        async def send_prompt(_text: str, _target=None) -> None:
+            pytest.fail("closed policy must not send a challenge")
+
+        decision = await coordinator.request(
+            proposal, attestation, send_prompt=send_prompt, timeout_seconds=1
+        )
+        assert decision.approved is False
+
+
+def test_second_approver_config_contract_is_strict_and_host_scoped():
+    policy = second_approver_policy_from_host_config({
+        "approvals": {"plugin_second_approver": {
+            "principal": "discord:account:reviewer-2", "platform": "discord",
+            "chat_id": "review-chat",
+        }},
+        "plugins": {"kwargs": {"principal": "attacker"}},
+    })
+    assert policy.principal_subject == "discord:account:reviewer-2"
+    with pytest.raises(ValueError, match="unknown fields"):
+        second_approver_policy_from_host_config({
+            "approvals": {"plugin_second_approver": {
+                "principal": "discord:account:reviewer-2", "platform": "discord",
+                "chat_id": "review-chat", "secret": "not-allowed",
+            }}
+        })

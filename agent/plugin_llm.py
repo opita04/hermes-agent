@@ -186,6 +186,7 @@ class PluginLlmRouteCapability:
     possible_recipients: tuple[str, ...] = ()
     reason: str = ""
     supports_strict_json_schema: bool = False
+    max_output_tokens_parameter: str = ""
     _transport_capability: Any = field(default=None, repr=False, compare=False)
 
 
@@ -214,6 +215,8 @@ class PluginLlmDispatchReceipt:
     result_hash: str
     structured_output_mode: str
     structured_schema_digest: str
+    supports_strict_json_schema: bool
+    max_output_tokens_parameter: str
 
 
 _ACTIVE_ROUTE_SEAL = object()
@@ -281,7 +284,8 @@ class PluginLlmDispatchPlan:
         "plan_id", "plugin_id", "operation_hash", "purpose_hash", "context_hash",
         "prompt_hash", "task_hash", "run_id", "nonce", "implementation",
         "max_attempts", "requested_provider", "requested_model", "provider", "model",
-        "origin", "runtime", "route_hash", "structured_output_mode",
+        "origin", "runtime", "route_hash", "supports_strict_json_schema",
+        "max_output_tokens_parameter", "structured_output_mode",
         "structured_schema_digest", "structured_schema_name", "timeout_seconds",
         "max_output_tokens", "_structured_schema_json", "_route", "_seal", "_owner_id",
     )
@@ -317,6 +321,8 @@ class PluginLlmDispatchPlan:
         self.model = actual_model
         self.origin = origin
         self.runtime = route.runtime
+        self.supports_strict_json_schema = route.supports_strict_json_schema
+        self.max_output_tokens_parameter = route.max_output_tokens_parameter
         self.structured_output_mode = structured_output_mode
         self.structured_schema_digest = structured_schema_digest
         self.structured_schema_name = f"plugin_response_{structured_schema_digest[:16]}"
@@ -328,6 +334,7 @@ class PluginLlmDispatchPlan:
             "provider": actual_provider, "model": actual_model,
             "origin": origin, "runtime": route.runtime,
             "supports_strict_json_schema": route.supports_strict_json_schema,
+            "max_output_tokens_parameter": route.max_output_tokens_parameter,
         })
         self._route = route
         self._seal = _DISPATCH_PLAN_SEAL
@@ -352,6 +359,7 @@ class PluginLlmActiveRouteCapability:
         "purpose_hash", "context_hash", "prompt_hash", "task_hash", "run_id", "nonce",
         "implementation", "max_attempts", "route_hash", "requested_provider",
         "requested_model", "provider", "model", "origin", "runtime", "_route",
+        "supports_strict_json_schema", "max_output_tokens_parameter",
         "structured_output_mode", "structured_schema_digest", "structured_schema_name",
         "timeout_seconds", "max_output_tokens", "_structured_schema_json",
         "_seal", "_lock", "_attempts_claimed",
@@ -366,7 +374,8 @@ class PluginLlmActiveRouteCapability:
             "plan_id", "plugin_id", "operation_hash", "purpose_hash", "context_hash",
             "prompt_hash", "task_hash", "run_id", "nonce", "implementation",
             "max_attempts", "route_hash", "requested_provider", "requested_model",
-            "provider", "model", "origin", "runtime", "structured_output_mode",
+            "provider", "model", "origin", "runtime", "supports_strict_json_schema",
+            "max_output_tokens_parameter", "structured_output_mode",
             "structured_schema_digest", "structured_schema_name", "timeout_seconds",
             "max_output_tokens", "_structured_schema_json",
         ):
@@ -917,7 +926,8 @@ class PluginLlm:
                 "context_hash", "prompt_hash", "task_hash", "run_id", "nonce",
                 "implementation", "max_attempts", "requested_provider",
                 "requested_model", "provider", "model", "origin", "runtime",
-                "route_hash", "structured_output_mode", "structured_schema_digest",
+                "route_hash", "supports_strict_json_schema",
+                "max_output_tokens_parameter", "structured_output_mode", "structured_schema_digest",
                 "structured_schema_name", "timeout_seconds", "max_output_tokens",
                 "_structured_schema_json",
             )
@@ -940,6 +950,7 @@ class PluginLlm:
             "origin": origin,
             "runtime": route.runtime,
             "supports_strict_json_schema": route.supports_strict_json_schema,
+            "max_output_tokens_parameter": route.max_output_tokens_parameter,
         })
 
     def plan_locked_dispatch(
@@ -1000,6 +1011,10 @@ class PluginLlm:
             or route.possible_recipients[0] != _STRICT_OPENAI_ORIGIN
             or route.runtime != _STRICT_OPENAI_RUNTIME
             or not route.supports_strict_json_schema
+            or route.max_output_tokens_parameter not in {
+                "max_completion_tokens",
+                "max_tokens",
+            }
         ):
             raise PluginLlmRouteUnsupportedError(
                 "active plugin LLM route cannot prove direct OpenAI strict schema support: "
@@ -1207,6 +1222,8 @@ class PluginLlm:
             result_hash=plugin_llm_payload_hash(text),
             structured_output_mode=capability.structured_output_mode,
             structured_schema_digest=capability.structured_schema_digest,
+            supports_strict_json_schema=capability.supports_strict_json_schema,
+            max_output_tokens_parameter=capability.max_output_tokens_parameter,
         )
         return PluginLlmStructuredResult(
             text=text,
@@ -1357,6 +1374,7 @@ class PluginLlm:
             runtime=transport_capability.runtime,
             possible_recipients=origins,
             supports_strict_json_schema=transport_capability.supports_strict_json_schema,
+            max_output_tokens_parameter=transport_capability.max_output_tokens_parameter,
             _transport_capability=transport_capability,
         )
 

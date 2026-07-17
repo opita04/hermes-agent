@@ -163,8 +163,9 @@ def test_approval_expiry_and_distinct_approver_fail_closed():
             approved=True, approver_subject=provenance.principal_subject
         )
     )
+    plugin_claims_no_separation = replace(proposal, distinct_approver_required=False)
     with pytest.raises(PluginApprovalError, match="distinct approver"):
-        broker.request(proposal, attestation)
+        broker.request(plugin_claims_no_separation, attestation)
 
 
 @pytest.mark.asyncio

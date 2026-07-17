@@ -15,6 +15,7 @@ from agent.plugin_llm import (
     PluginLlmActiveRouteCapability,
     PluginLlmDispatchPlan,
     PluginLlmRouteCapability,
+    PluginLlmRoutePolicy,
     PluginLlmRouteUnsupportedError,
     _TrustPolicy,
     make_plugin_llm_for_test,
@@ -52,6 +53,7 @@ def _route() -> PluginLlmRouteCapability:
         runtime="openai_chat_completions",
         possible_recipients=("https://api.openai.com",),
         supports_strict_json_schema=True,
+        max_output_tokens_parameter="max_completion_tokens",
         _transport_capability=object(),
     )
 
@@ -67,18 +69,26 @@ def _llm(*, plugin_id="locked-plugin", sync_caller=None, async_caller=None):
     )
 
 
-def _production_transport_llm():
+def _production_transport_llm(model: str = "gpt-5.4"):
     return make_plugin_llm_for_test(
         plugin_id="locked-plugin",
-        policy=_TrustPolicy(plugin_id="locked-plugin"),
-        active_route_loader=lambda: ("openai", "gpt-5.4"),
+        policy=_TrustPolicy(
+            plugin_id="locked-plugin",
+            allow_provider_override=True,
+            allow_any_provider=True,
+            allow_model_override=True,
+            allow_any_model=True,
+        ),
+        active_route_loader=lambda: ("openai", model),
     )
 
 
-def _fake_openai_client() -> MagicMock:
+def _fake_openai_client(model: str = "gpt-5.4") -> MagicMock:
     client = MagicMock()
     client.base_url = "https://api.openai.com/v1"
-    client.chat.completions.create.return_value = _response()
+    response = _response()
+    response.model = model
+    client.chat.completions.create.return_value = response
     return client
 
 
@@ -195,6 +205,10 @@ def test_exact_host_approval_mints_bounded_active_route_capability():
     assert receipt.capability_id == capability.capability_id
     assert receipt.structured_output_mode == PLUGIN_LLM_STRUCTURED_OUTPUT_MODE
     assert receipt.structured_schema_digest == plan.structured_schema_digest
+    assert plan.supports_strict_json_schema is True
+    assert plan.max_output_tokens_parameter == "max_completion_tokens"
+    assert receipt.supports_strict_json_schema is True
+    assert receipt.max_output_tokens_parameter == "max_completion_tokens"
     assert capability.approval_id
     assert capability.max_attempts == 2
 
@@ -223,7 +237,7 @@ def test_sync_production_transport_sends_exact_strict_openai_sdk_request(monkeyp
         "model": "gpt-5.4",
         "messages": messages,
         "timeout": 60.0,
-        "max_tokens": 4096,
+        "max_completion_tokens": 4096,
         "response_format": {
             "type": "json_schema",
             "json_schema": {
@@ -237,6 +251,50 @@ def test_sync_production_transport_sends_exact_strict_openai_sdk_request(monkeyp
     assert receipt is not None
     assert receipt.structured_output_mode == "strict_json_schema"
     assert receipt.structured_schema_digest == SCHEMA_DIGEST
+    assert receipt.supports_strict_json_schema is True
+    assert receipt.max_output_tokens_parameter == "max_completion_tokens"
+
+
+@pytest.mark.parametrize(
+    ("model", "parameter"),
+    [("gpt-5.4", "max_completion_tokens"), ("gpt-4-turbo", "max_tokens")],
+)
+def test_sync_strict_transport_uses_exact_modern_or_legacy_output_parameter(
+    monkeypatch, model, parameter
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-secret")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    client = _fake_openai_client(model)
+    llm = _production_transport_llm(model)
+    messages = [{"role": "user", "content": "bounded"}]
+
+    with (
+        patch("agent.auxiliary_client._openai_http_client_kwargs", return_value={}),
+        patch("agent.auxiliary_client.OpenAI", return_value=client),
+    ):
+        llm.complete(
+            messages,
+            max_tokens=321,
+            route_policy=PluginLlmRoutePolicy(provider="openai", model=model),
+        )
+
+    request = client.chat.completions.create.call_args.kwargs
+    assert request[parameter] == 321
+    assert ({"max_tokens", "max_completion_tokens"} & set(request)) == {parameter}
+
+
+def test_sync_unknown_openai_parameter_fails_before_client(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-secret")
+    llm = _production_transport_llm("gpt-4.2")
+    with patch("agent.auxiliary_client.OpenAI") as build, pytest.raises(
+        PluginLlmRouteUnsupportedError, match="output-ceiling"
+    ):
+        llm.complete(
+            [{"role": "user", "content": "bounded"}],
+            max_tokens=321,
+            route_policy=PluginLlmRoutePolicy(provider="openai", model="gpt-4.2"),
+        )
+    build.assert_not_called()
 
 
 def test_operation_hash_alone_cannot_mint_authority_and_plans_are_sealed():
@@ -443,6 +501,7 @@ def test_unsupported_provider_codex_model_origin_or_schema_capability_is_zero_di
         runtime=runtime,
         possible_recipients=(origin,),
         supports_strict_json_schema=schema_support,
+        max_output_tokens_parameter=("max_completion_tokens" if schema_support else ""),
         _transport_capability=object(),
     )
     llm = make_plugin_llm_for_test(
@@ -520,7 +579,7 @@ async def test_async_production_transport_sends_exact_strict_openai_sdk_request(
         "model": "gpt-5.4",
         "messages": messages,
         "timeout": PLUGIN_LLM_STRICT_TIMEOUT_SECONDS,
-        "max_tokens": PLUGIN_LLM_STRICT_MAX_OUTPUT_TOKENS,
+        "max_completion_tokens": PLUGIN_LLM_STRICT_MAX_OUTPUT_TOKENS,
         "response_format": {
             "type": "json_schema",
             "json_schema": {
@@ -534,3 +593,49 @@ async def test_async_production_transport_sends_exact_strict_openai_sdk_request(
     assert receipt is not None
     assert receipt.structured_output_mode == PLUGIN_LLM_STRUCTURED_OUTPUT_MODE
     assert receipt.structured_schema_digest == SCHEMA_DIGEST
+    assert receipt.supports_strict_json_schema is True
+    assert receipt.max_output_tokens_parameter == "max_completion_tokens"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "parameter"),
+    [("gpt-5.4", "max_completion_tokens"), ("gpt-4-turbo", "max_tokens")],
+)
+async def test_async_strict_transport_uses_exact_modern_or_legacy_output_parameter(
+    monkeypatch, model, parameter
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-secret")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    client = _fake_openai_client(model)
+    llm = _production_transport_llm(model)
+    messages = [{"role": "user", "content": "bounded"}]
+
+    with (
+        patch("agent.auxiliary_client._openai_http_client_kwargs", return_value={}),
+        patch("agent.auxiliary_client.OpenAI", return_value=client),
+    ):
+        await llm.acomplete(
+            messages,
+            max_tokens=321,
+            route_policy=PluginLlmRoutePolicy(provider="openai", model=model),
+        )
+
+    request = client.chat.completions.create.call_args.kwargs
+    assert request[parameter] == 321
+    assert ({"max_tokens", "max_completion_tokens"} & set(request)) == {parameter}
+
+
+@pytest.mark.asyncio
+async def test_async_unknown_openai_parameter_fails_before_client(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-secret")
+    llm = _production_transport_llm("gpt-4.2")
+    with patch("agent.auxiliary_client.OpenAI") as build, pytest.raises(
+        PluginLlmRouteUnsupportedError, match="output-ceiling"
+    ):
+        await llm.acomplete(
+            [{"role": "user", "content": "bounded"}],
+            max_tokens=321,
+            route_policy=PluginLlmRoutePolicy(provider="openai", model="gpt-4.2"),
+        )
+    build.assert_not_called()

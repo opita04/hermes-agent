@@ -11,7 +11,7 @@ import inspect
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Awaitable, Callable
 
 from hermes_cli.invocation_attestation import HostInvocationAttestation
@@ -273,6 +273,26 @@ ApprovalRequester = Callable[
 ]
 
 
+@dataclass(frozen=True, slots=True)
+class HostPluginApprovalPolicy:
+    """Host-owned risk policy; plugin-proposed separation flags are ignored."""
+
+    independent_approver_risks: frozenset[str] = frozenset(
+        {"high", "release-critical"}
+    )
+    operator_approvable_risks: frozenset[str] = frozenset(
+        {"low", "medium", "bounded", "bounded-read", "provider-egress"}
+    )
+
+    def requires_independent_approver(self, risk: str) -> bool:
+        normalized = str(risk or "").strip().lower().replace("_", "-")
+        if normalized in self.independent_approver_risks:
+            return True
+        if normalized in self.operator_approvable_risks:
+            return False
+        raise PluginApprovalError(f"host approval policy does not recognize risk {risk!r}")
+
+
 class HostPluginApprovalBroker:
     """Trusted host seam that turns an explicit UI decision into a capability."""
 
@@ -282,6 +302,7 @@ class HostPluginApprovalBroker:
         *,
         ttl_seconds: float = 300.0,
         clock: Callable[[], float] = time.time,
+        policy: HostPluginApprovalPolicy | None = None,
     ) -> None:
         if not callable(requester):
             raise TypeError("approval requester must be callable")
@@ -290,6 +311,19 @@ class HostPluginApprovalBroker:
         self._requester = requester
         self._ttl_seconds = float(ttl_seconds)
         self._clock = clock
+        self._policy = policy or HostPluginApprovalPolicy()
+
+    def _host_policy_proposal(
+        self, proposal: PluginApprovalProposal
+    ) -> PluginApprovalProposal:
+        if not isinstance(proposal, PluginApprovalProposal):
+            raise PluginApprovalError("plugin approval proposal is invalid")
+        return replace(
+            proposal,
+            distinct_approver_required=self._policy.requires_independent_approver(
+                proposal.risk
+            ),
+        )
 
     @staticmethod
     def _validate_context(
@@ -349,6 +383,7 @@ class HostPluginApprovalBroker:
     def request(
         self, proposal: PluginApprovalProposal, attestation: HostInvocationAttestation
     ) -> HostPluginApproval:
+        proposal = self._host_policy_proposal(proposal)
         decision = self._requester(proposal, attestation)
         if inspect.isawaitable(decision):
             raise PluginApprovalError("async approval requester must use arequest()")
@@ -357,6 +392,7 @@ class HostPluginApprovalBroker:
     async def arequest(
         self, proposal: PluginApprovalProposal, attestation: HostInvocationAttestation
     ) -> HostPluginApproval:
+        proposal = self._host_policy_proposal(proposal)
         decision = self._requester(proposal, attestation)
         if inspect.isawaitable(decision):
             decision = await decision
@@ -400,6 +436,7 @@ def approval_expectation(
 __all__ = [
     "HostPluginApproval",
     "HostPluginApprovalBroker",
+    "HostPluginApprovalPolicy",
     "PluginApprovalDecision",
     "PluginApprovalError",
     "PluginApprovalExpectation",

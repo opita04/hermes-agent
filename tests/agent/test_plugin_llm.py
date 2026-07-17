@@ -1089,6 +1089,8 @@ class TestProductionStrictRouteWiring:
             model="gpt-5.4",
             runtime="openai_chat_completions",
             https_origins=("https://api.openai.com",),
+            supports_strict_json_schema=True,
+            max_output_tokens_parameter="max_completion_tokens",
             supports_provider_retrieval=False,
             max_transport_attempts=1,
         )
@@ -1208,6 +1210,8 @@ class TestProductionStrictRouteWiring:
             model="gpt-5.4",
             runtime="openai_codex_responses",
             https_origins=("https://chatgpt.com",),
+            supports_strict_json_schema=False,
+            max_output_tokens_parameter="",
             supports_provider_retrieval=False,
             max_transport_attempts=1,
         )

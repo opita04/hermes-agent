@@ -17,6 +17,7 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable
+from urllib.parse import urlsplit
 
 from hermes_cli.invocation_attestation import (
     HostInvocationAttestation,
@@ -43,6 +44,96 @@ def proposal_digest(proposal: PluginApprovalProposal) -> str:
     ).hexdigest()
 
 
+def _safe_leaf(value: object, *, limit: int = 160) -> str:
+    """Render one bounded control-free proposal leaf without prompt syntax."""
+    text = "".join(
+        char if char.isprintable() and char not in "`\r\n" else "?"
+        for char in str(value or "")
+    )
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+def _safe_egress(value: str) -> str:
+    """Show only the canonical origin, never URL credentials/query/fragment."""
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError
+        port = parsed.port
+        return f"https://{parsed.hostname.lower()}" + (
+            f":{port}" if port not in {None, 443} else ""
+        )
+    except (TypeError, ValueError):
+        return "[invalid egress origin]"
+
+
+def proposal_security_summary(proposal: PluginApprovalProposal) -> tuple[str, ...]:
+    """Sanitized canonical security leaves; excludes prompt/context/nonce secrets."""
+    return (
+        f"Risk: {_safe_leaf(proposal.risk)}",
+        f"Task / run / operation: {_safe_leaf(proposal.task_hash)} / "
+        f"{_safe_leaf(proposal.run_id)} / {_safe_leaf(proposal.operation_hash)}",
+        f"Route / schema: {_safe_leaf(proposal.route_hash or '[none]')} / "
+        f"{_safe_leaf(proposal.structured_output_mode or '[none]')} / "
+        f"{_safe_leaf(proposal.structured_schema_digest or '[none]')}",
+        "Egress: " + (", ".join(_safe_egress(item) for item in proposal.egress) or "[none]"),
+        f"Evidence authority / plan: {_safe_leaf(proposal.evidence_authority_hash)} / "
+        f"{_safe_leaf(proposal.evidence_plan_id or '[none]')}",
+        f"Budget / attempts: {_safe_leaf(proposal.exact_budget_hash)} / {proposal.max_attempts}",
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class GatewaySecondApproverPolicy:
+    """Host-configured independent relay identity and exact reply channel."""
+
+    principal_subject: str
+    platform: str
+    chat_id: str
+    thread_id: str = ""
+
+    def __post_init__(self) -> None:
+        required = (self.principal_subject, self.platform, self.chat_id)
+        if any(not isinstance(value, str) or not value.strip() for value in required):
+            raise ValueError("gateway second approver principal/platform/chat are required")
+        if not isinstance(self.thread_id, str):
+            raise ValueError("gateway second approver thread must be a string")
+        principal = self.principal_subject.strip()
+        platform = self.platform.strip()
+        chat_id = self.chat_id.strip()
+        thread_id = self.thread_id.strip()
+        expected_prefix = f"{platform}:account:"
+        if not principal.startswith(expected_prefix) or not principal.removeprefix(
+            expected_prefix
+        ):
+            raise ValueError("gateway second approver principal must match platform")
+        object.__setattr__(self, "principal_subject", principal)
+        object.__setattr__(self, "platform", platform)
+        object.__setattr__(self, "chat_id", chat_id)
+        object.__setattr__(self, "thread_id", thread_id)
+
+
+def second_approver_policy_from_host_config(config: object) -> GatewaySecondApproverPolicy | None:
+    """Parse only the host-owned approvals.plugin_second_approver config leaf."""
+    if not isinstance(config, dict):
+        return None
+    approvals = config.get("approvals")
+    raw = approvals.get("plugin_second_approver") if isinstance(approvals, dict) else None
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("approvals.plugin_second_approver must be a mapping")
+    allowed = {"principal", "platform", "chat_id", "thread_id"}
+    if set(raw) - allowed:
+        raise ValueError("approvals.plugin_second_approver contains unknown fields")
+    return GatewaySecondApproverPolicy(
+        principal_subject=raw.get("principal", ""),
+        platform=raw.get("platform", ""),
+        chat_id=raw.get("chat_id", ""),
+        thread_id=raw.get("thread_id", ""),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class GatewayApprovalAudit:
     invocation_id: str
@@ -51,6 +142,7 @@ class GatewayApprovalAudit:
     proposal_digest: str
     challenge_digest: str
     principal_digest: str
+    invoking_principal_digest: str
     channel_digest: str
     decision: str
     provenance: str
@@ -60,6 +152,7 @@ class GatewayApprovalAudit:
 class _Pending:
     invocation_id: str
     principal: str
+    invoking_principal: str
     session_id: str
     platform: str
     chat_id: str
@@ -74,17 +167,23 @@ class _Pending:
     decision: str | None = None
 
 
-PromptSender = Callable[[str], Awaitable[None]]
+PromptSender = Callable[[str, GatewaySecondApproverPolicy | None], Awaitable[None]]
 
 
 class GatewayPluginApprovalCoordinator:
     """Own pending authenticated relay decisions for one gateway process."""
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        second_approver: GatewaySecondApproverPolicy | None = None,
+    ) -> None:
         self._clock = clock
         self._lock = threading.Lock()
         self._pending: dict[str, _Pending] = {}
         self._audit: list[GatewayApprovalAudit] = []
+        self._second_approver = second_approver
 
     @property
     def audit_events(self) -> tuple[GatewayApprovalAudit, ...]:
@@ -100,6 +199,7 @@ class GatewayPluginApprovalCoordinator:
                 proposal_digest=pending.proposal_digest,
                 challenge_digest=_digest(pending.challenge),
                 principal_digest=_digest(pending.principal),
+                invoking_principal_digest=_digest(pending.invoking_principal),
                 channel_digest=_digest(
                     "\x00".join(
                         (pending.platform, pending.chat_id, pending.thread_id, pending.session_id)
@@ -119,13 +219,36 @@ class GatewayPluginApprovalCoordinator:
         timeout_seconds: float,
     ) -> PluginApprovalDecision:
         source = attestation.source
+        target = self._second_approver if proposal.distinct_approver_required else None
+        if proposal.distinct_approver_required and target is None:
+            return PluginApprovalDecision(
+                approved=False,
+                approver_subject="",
+                reason="independent gateway approver is not configured",
+            )
+        if target is not None and target.platform != source.get("platform", ""):
+            return PluginApprovalDecision(
+                approved=False,
+                approver_subject="",
+                reason="configured gateway approver is on a different relay platform",
+            )
+        decision_principal = (
+            target.principal_subject if target is not None else attestation.principal_subject
+        )
+        if proposal.distinct_approver_required and decision_principal == attestation.principal_subject:
+            return PluginApprovalDecision(
+                approved=False,
+                approver_subject="",
+                reason="configured gateway approver is not independent",
+            )
         pending = _Pending(
             invocation_id=attestation.request_id,
-            principal=attestation.principal_subject,
-            session_id=attestation.session_id,
-            platform=source.get("platform", ""),
-            chat_id=source.get("chat_id", ""),
-            thread_id=source.get("thread_id", ""),
+            principal=decision_principal,
+            invoking_principal=attestation.principal_subject,
+            session_id=("" if target is not None else attestation.session_id),
+            platform=(target.platform if target is not None else source.get("platform", "")),
+            chat_id=(target.chat_id if target is not None else source.get("chat_id", "")),
+            thread_id=(target.thread_id if target is not None else source.get("thread_id", "")),
             surface=attestation.surface,
             plugin=proposal.plugin_id,
             operation=proposal.operation_hash,
@@ -141,7 +264,7 @@ class GatewayPluginApprovalCoordinator:
                 (
                     pending.invocation_id,
                     pending.principal,
-                    pending.session_id,
+                    attestation.session_id,
                     pending.platform,
                     pending.chat_id,
                 )
@@ -155,17 +278,17 @@ class GatewayPluginApprovalCoordinator:
 
         with self._lock:
             self._pending[pending.challenge] = pending
-        prompt = (
+        prompt = "\n".join((
             "Approve this exact one-use plugin capability?\n"
             f"Plugin: `{pending.plugin}`\n"
-            f"Operation: `{pending.operation}`\n"
-            f"Proposal digest: `{pending.proposal_digest}`\n"
+            + "\n".join(proposal_security_summary(proposal)) + "\n"
+            f"Proposal digest (SHA-256): `{pending.proposal_digest}`\n"
             f"Approve: `{_COMMAND} {pending.challenge} approve`\n"
             f"Deny: `{_COMMAND} {pending.challenge} deny`\n"
-            "Only this authenticated account, chat, thread, and session can answer."
-        )
+            "Only the configured authenticated principal and channel can answer.",
+        ))
         try:
-            await send_prompt(prompt)
+            await send_prompt(prompt, target)
             resolved = await asyncio.to_thread(pending.event.wait, timeout_seconds)
         except asyncio.CancelledError:
             with self._lock:
@@ -236,7 +359,7 @@ class GatewayPluginApprovalCoordinator:
                 return True
             if (
                 pending.principal != principal
-                or pending.session_id != session_id
+                or (pending.session_id and pending.session_id != session_id)
                 or pending.platform != platform
                 or pending.chat_id != chat_id
                 or pending.thread_id != thread_id
@@ -297,5 +420,8 @@ __all__ = [
     "GatewayApprovalAudit",
     "GatewayPluginApprovalCoordinator",
     "GatewayPluginDecisionService",
+    "GatewaySecondApproverPolicy",
     "proposal_digest",
+    "proposal_security_summary",
+    "second_approver_policy_from_host_config",
 ]

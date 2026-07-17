@@ -52,7 +52,27 @@ One approval therefore covers one logical call and at most two identical transpo
 attempts. A failed validation does not consume an attempt and makes zero provider
 calls. A claimed attempt is burned even when transport fails.
 
-The direct OpenAI SDK call always receives `timeout=60`, `max_tokens=4096`, and:
+The direct OpenAI SDK call always receives `timeout=60`, an exact 4096 output
+ceiling (`max_completion_tokens=4096` for accepted modern model families, or
+`max_tokens=4096` only for explicitly compatible legacy families), and:
+
+High and `release-critical` gateway proposals require a host-owned designated
+second approver. Configure the gateway host (not plugin arguments) with:
+
+```yaml
+approvals:
+  plugin_second_approver:
+    principal: "discord:account:123456789"
+    platform: "discord"
+    chat_id: "987654321"
+    thread_id: ""  # optional
+```
+
+The configured principal must differ from the invoking authenticated principal
+and must answer the one-use exact challenge from the configured authenticated
+channel. `medium` (and legacy `bounded`) proposals may be explicitly approved
+by the invoking authenticated operator. CLI/Desktop high-risk proposals remain
+closed because those surfaces currently authenticate no independent identity.
 
 ```python
 response_format={

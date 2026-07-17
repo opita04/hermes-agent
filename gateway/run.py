@@ -3156,9 +3156,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._pending_approvals: Dict[str, Dict[str, Any]] = {}
         # Exact, authenticated plugin-capability decisions are intentionally
         # separate from the global dangerous-command approval queue.
-        from hermes_cli.gateway_plugin_approval import GatewayPluginApprovalCoordinator
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.gateway_plugin_approval import (
+            GatewayPluginApprovalCoordinator,
+            second_approver_policy_from_host_config,
+        )
 
-        self._plugin_approval_coordinator = GatewayPluginApprovalCoordinator()
+        self._plugin_approval_coordinator = GatewayPluginApprovalCoordinator(
+            second_approver=second_approver_policy_from_host_config(
+                load_config_readonly()
+            )
+        )
 
         # Track platforms that failed to connect for background reconnection.
         # Key: Platform enum, Value: {"config": platform_config, "attempts": int, "next_retry": float}
@@ -10509,15 +10517,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _plugin_adapter = self._adapter_for_source(source)
                     _plugin_loop = asyncio.get_running_loop()
 
-                    async def _send_plugin_prompt(prompt: str) -> None:
+                    async def _send_plugin_prompt(prompt: str, target=None) -> None:
                         if _plugin_adapter is None:
                             raise RuntimeError("gateway adapter unavailable")
-                        result = await _plugin_adapter.send(
-                            source.chat_id,
-                            prompt,
-                            metadata=self._thread_metadata_for_source(
+                        chat_id = target.chat_id if target is not None else source.chat_id
+                        metadata = (
+                            ({"thread_id": target.thread_id} if target.thread_id else {})
+                            if target is not None
+                            else self._thread_metadata_for_source(
                                 source, self._reply_anchor_for_event(event)
-                            ),
+                            )
+                        )
+                        result = await _plugin_adapter.send(
+                            chat_id,
+                            prompt,
+                            metadata=metadata,
                         )
                         if getattr(result, "success", True) is False:
                             raise RuntimeError("gateway approval prompt delivery failed")
@@ -19803,13 +19817,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
                 from hermes_cli.gateway_plugin_approval import GatewayPluginDecisionService
 
-                async def _send_plugin_prompt(prompt: str) -> None:
+                async def _send_plugin_prompt(prompt: str, target=None) -> None:
                     if _status_adapter is None:
                         raise RuntimeError("gateway adapter unavailable")
                     result = await _status_adapter.send(
-                        _status_chat_id,
+                        target.chat_id if target is not None else _status_chat_id,
                         prompt,
-                        metadata=_status_thread_metadata,
+                        metadata=(
+                            {"thread_id": target.thread_id} if target.thread_id else {}
+                        ) if target is not None else _status_thread_metadata,
                     )
                     if getattr(result, "success", True) is False:
                         raise RuntimeError("gateway approval prompt delivery failed")

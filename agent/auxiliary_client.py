@@ -756,8 +756,9 @@ class StrictAuxiliaryTransportCapability:
     model: str
     runtime: str
     https_origins: Tuple[str, ...]
+    supports_strict_json_schema: bool
+    max_output_tokens_parameter: str
     supports_provider_retrieval: bool = False
-    supports_strict_json_schema: bool = False
     max_transport_attempts: int = 1
     _client: Any = field(default=None, repr=False, compare=False)
     _seal: object = field(default=None, repr=False, compare=False)
@@ -824,6 +825,41 @@ def _strict_normalize_model(provider: str, model: Any) -> str:
     return raw
 
 
+def _strict_openai_max_output_tokens_parameter(model: str) -> str:
+    """Return the proven Chat Completions output-ceiling parameter.
+
+    Strict transport must not discover parameter compatibility by making a
+    credentialed request.  Modern OpenAI families use
+    ``max_completion_tokens``; only the explicitly enumerated legacy Chat
+    Completions families retain ``max_tokens``.  Unknown model selectors fail
+    readiness before an SDK client (and therefore transport) is created.
+    """
+    normalized = _strict_normalize_model("openai", model).lower()
+    modern_families = ("gpt-4o", "gpt-4.1", "gpt-5", "o1", "o3", "o4")
+    if any(
+        normalized == family
+        or normalized.startswith(f"{family}-")
+        or normalized.startswith(f"{family}.")
+        for family in modern_families
+    ):
+        return "max_completion_tokens"
+    if any(
+        normalized == family or normalized.startswith(f"{family}-")
+        for family in ("gpt-3.5-turbo", "gpt-4-turbo")
+    ) or normalized in {
+        "gpt-4",
+        "gpt-4-0314",
+        "gpt-4-0613",
+        "gpt-4-32k",
+        "gpt-4-32k-0314",
+        "gpt-4-32k-0613",
+    }:
+        return "max_tokens"
+    raise StrictAuxiliaryTransportError(
+        f"strict OpenAI model {model!r} has no proven Chat Completions output-ceiling parameter"
+    )
+
+
 def _strict_codex_credential() -> Optional[str]:
     """Read one Codex credential without selecting/rotating a pool entry."""
     entry = _peek_pool_entry("openai-codex")
@@ -880,6 +916,9 @@ def preflight_strict_auxiliary_transport(
     normalized_model = _strict_normalize_model(raw_provider, model)
 
     if raw_provider == "openai":
+        max_output_tokens_parameter = _strict_openai_max_output_tokens_parameter(
+            normalized_model
+        )
         if str(os.getenv("OPENAI_BASE_URL", "") or "").strip():
             raise StrictAuxiliaryTransportError(
                 "OPENAI_BASE_URL is not allowed for the strict OpenAI auxiliary transport"
@@ -898,6 +937,7 @@ def preflight_strict_auxiliary_transport(
             runtime="openai_chat_completions",
             https_origins=(_STRICT_OPENAI_ORIGIN,),
             supports_strict_json_schema=True,
+            max_output_tokens_parameter=max_output_tokens_parameter,
             _client=client,
             _seal=_STRICT_CAPABILITY_SEAL,
         )
@@ -916,6 +956,8 @@ def preflight_strict_auxiliary_transport(
         model=normalized_model,
         runtime="openai_codex_responses",
         https_origins=(_STRICT_CODEX_ORIGIN,),
+        supports_strict_json_schema=False,
+        max_output_tokens_parameter="",
         _client=client,
         _seal=_STRICT_CAPABILITY_SEAL,
     )
@@ -1030,7 +1072,14 @@ def call_strict_auxiliary(
         )
     if capability.runtime == "openai_chat_completions":
         if max_tokens is not None:
-            request["max_tokens"] = max_tokens
+            if capability.max_output_tokens_parameter not in {
+                "max_completion_tokens",
+                "max_tokens",
+            }:
+                raise StrictAuxiliaryTransportError(
+                    "strict OpenAI capability has no proven output-ceiling parameter"
+                )
+            request[capability.max_output_tokens_parameter] = max_tokens
         if temperature is not None:
             request["temperature"] = temperature
         if extra_body is not None:
