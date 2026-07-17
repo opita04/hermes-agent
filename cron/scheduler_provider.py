@@ -25,10 +25,21 @@ import threading
 from abc import ABC, abstractmethod
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+    try:
+        import msvcrt
+    except ImportError:  # pragma: no cover
+        msvcrt = None
+
 
 logger = logging.getLogger("cron.scheduler_provider")
 
 _CRON_SCHEDULER_RUNTIME_OWNERS = frozenset({"gateway", "desktop"})
+_OWNER_LEASES: dict[int, Any] = {}
+_OWNER_LEASES_LOCK = threading.Lock()
 
 
 def _read_scheduler_owner_config_strict() -> dict[str, Any] | None:
@@ -71,7 +82,10 @@ def _read_scheduler_owner_config_strict() -> dict[str, Any] | None:
             raise ValueError("managed cron section must be a mapping")
         effective_cron = dict(user_cron)
         effective_cron.update(managed_cron)
-        return {"cron": effective_cron}
+        return {
+            "cron": effective_cron,
+            "_scheduler_owner_omitted": "scheduler_owner" not in effective_cron,
+        }
     except Exception:
         logger.error(
             "Unable to read a valid cron.scheduler_owner; scheduler startup disabled. "
@@ -119,9 +133,78 @@ def resolve_owned_cron_scheduler(
     runtime_owner: str, *, config: dict[str, Any] | None = None
 ) -> "CronScheduler | None":
     """Resolve the provider only after the shared ownership gate succeeds."""
-    if not should_start_cron_scheduler(runtime_owner, config=config):
+    effective_config = config
+    if effective_config is None:
+        effective_config = _read_scheduler_owner_config_strict()
+        if effective_config is None:
+            return None
+
+    omitted = effective_config.get("_scheduler_owner_omitted") is True
+    lease = None
+    if omitted:
+        # Legacy Desktop installations omit this newer key. Both real runtimes
+        # may contend, but a narrow exact-home lease permits exactly one owner.
+        lease = _acquire_scheduler_owner_lease()
+        if lease is None:
+            return None
+    elif not should_start_cron_scheduler(runtime_owner, config=effective_config):
         return None
-    return resolve_cron_scheduler()
+
+    try:
+        provider = resolve_cron_scheduler()
+    except BaseException:
+        if lease is not None:
+            _release_owner_lease_handle(lease)
+        raise
+    if lease is not None:
+        with _OWNER_LEASES_LOCK:
+            _OWNER_LEASES[id(provider)] = lease
+    return provider
+
+
+def _acquire_scheduler_owner_lease():
+    """Try to reserve omitted-owner dispatch for this exact HERMES_HOME."""
+    from hermes_constants import get_hermes_home
+
+    lock_dir = get_hermes_home().expanduser().resolve() / "cron"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_dir / ".scheduler-owner.lock", "a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif msvcrt is not None:  # pragma: no cover - Windows
+            handle.seek(0)
+            if handle.read(1) == "":
+                handle.write("0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+        else:  # pragma: no cover
+            handle.close()
+            return None
+        return handle
+    except OSError:
+        handle.close()
+        return None
+
+
+def _release_owner_lease_handle(handle) -> None:
+    try:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        elif msvcrt is not None:  # pragma: no cover - Windows
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+    finally:
+        handle.close()
+
+
+def release_cron_scheduler_ownership(provider: "CronScheduler") -> None:
+    """Release a provider's omitted-owner lease after its ticker is dead."""
+    with _OWNER_LEASES_LOCK:
+        lease = _OWNER_LEASES.pop(id(provider), None)
+    if lease is not None:
+        _release_owner_lease_handle(lease)
 
 
 class CronScheduler(ABC):

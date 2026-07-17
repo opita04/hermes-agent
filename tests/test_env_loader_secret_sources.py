@@ -7,6 +7,7 @@ don't see an unexplained "credentials ✓" line when their .env is empty.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -274,3 +275,75 @@ def test_apply_external_secret_sources_bad_ttl_does_not_crash(tmp_path, monkeypa
 
     # Coerced to the 300s default rather than raising ValueError.
     assert captured["cache_ttl_seconds"] == 300
+
+
+def test_exact_home_reset_removes_only_that_homes_dynamic_external_names(
+    tmp_path, monkeypatch
+):
+    home_a = (tmp_path / "profiles" / "alpha").resolve()
+    home_b = (tmp_path / "profiles" / "beta").resolve()
+    home_a.mkdir(parents=True)
+    home_b.mkdir(parents=True)
+    key_a = "FIXTURE_ALPHA_DYNAMIC_VALUE"
+    key_b = "FIXTURE_BETA_DYNAMIC_VALUE"
+    monkeypatch.setenv(key_a, "alpha-old")
+    monkeypatch.setenv(key_b, "beta-current")
+    env_loader._APPLIED_HOMES.update({str(home_a), str(home_b)})
+    env_loader._EXTERNAL_NAMES_BY_HOME.update(
+        {str(home_a): {key_a}, str(home_b): {key_b}}
+    )
+    env_loader._SECRET_SOURCES.update({key_a: "fixture", key_b: "fixture"})
+    invalidated = []
+    monkeypatch.setattr(
+        "agent.secret_sources.registry.invalidate_caches",
+        lambda home: invalidated.append(home),
+    )
+
+    env_loader.reset_secret_source_cache(home_a)
+
+    assert key_a not in os.environ
+    assert os.environ[key_b] == "beta-current"
+    assert str(home_a) not in env_loader._APPLIED_HOMES
+    assert env_loader._APPLIED_HOMES == {str(home_b)}
+    assert env_loader._EXTERNAL_NAMES_BY_HOME == {str(home_b): {key_b}}
+    assert env_loader.get_secret_source(key_a) is None
+    assert env_loader.get_secret_source(key_b) == "fixture"
+    assert invalidated == [home_a]
+
+
+def test_strict_external_failure_does_not_mark_home_applied_or_reuse_stale_value(
+    tmp_path, monkeypatch
+):
+    from agent.secret_sources.base import ErrorKind, FetchResult
+    from agent.secret_sources.registry import ApplyReport, SourceReport
+
+    home = (tmp_path / "profiles" / "alpha").resolve()
+    home.mkdir(parents=True)
+    key = "FIXTURE_ALPHA_DYNAMIC_VALUE"
+    monkeypatch.setenv(key, "alpha-stale")
+    env_loader._APPLIED_HOMES.add(str(home))
+    env_loader._EXTERNAL_NAMES_BY_HOME[str(home)] = {key}
+    env_loader._SECRET_SOURCES[key] = "fixture"
+    monkeypatch.setattr("agent.secret_sources.registry.invalidate_caches", lambda _home: None)
+    monkeypatch.setattr(env_loader, "_load_secrets_config", lambda *_a, **_k: {"fixture": {"enabled": True}})
+    report = ApplyReport(
+        sources=[
+            SourceReport(
+                name="fixture",
+                label="Fixture",
+                result=FetchResult(
+                    error="fixture refresh failed", error_kind=ErrorKind.NETWORK
+                ),
+            )
+        ]
+    )
+    monkeypatch.setattr("agent.secret_sources.registry.apply_all", lambda *_a, **_k: report)
+
+    env_loader.reset_secret_source_cache(home)
+    with pytest.raises(RuntimeError, match="source failure"):
+        env_loader._apply_external_secret_sources(home, strict=True)
+
+    assert key not in os.environ
+    assert str(home) not in env_loader._APPLIED_HOMES
+    assert str(home) not in env_loader._EXTERNAL_NAMES_BY_HOME
+    assert env_loader.get_secret_source(key) is None

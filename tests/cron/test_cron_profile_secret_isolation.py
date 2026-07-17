@@ -1,0 +1,423 @@
+"""Deterministic regressions for exact-profile cron secret isolation.
+
+All values are local fixtures. Tests never read a developer secret source,
+configuration, or registry.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+
+@pytest.fixture
+def profile_homes(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "hermes"
+    homes = (root / "profiles" / "alpha", root / "profiles" / "beta")
+    for home in homes:
+        (home / "scripts").mkdir(parents=True)
+        (home / "cron").mkdir()
+    return homes
+
+
+@pytest.mark.parametrize("raised", [RuntimeError("fixture-exception"), SystemExit("fixture-base")])
+def test_exact_profile_environment_refreshes_inside_guard_and_restores_outer_state(
+    profile_homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, raised: BaseException
+) -> None:
+    from agent.secret_scope import (
+        current_secret_scope,
+        exact_profile_environment,
+        get_secret,
+        set_secret_scope,
+    )
+    from hermes_constants import get_hermes_home
+
+    home, _ = profile_homes
+    (home / ".env").write_text("FIXTURE_ROTATING_VALUE=dotenv-placeholder\n")
+    monkeypatch.setenv("FIXTURE_OUTER_VALUE", "outer-fixture")
+    monkeypatch.setenv("HERMES_HOME", "outer-home")
+    monkeypatch.setenv("HERMES_PROFILE", "outer-profile")
+    outer_scope = {"FIXTURE_SCOPE_VALUE": "outer-scope"}
+    token = set_secret_scope(outer_scope)
+    seen: list[tuple[str, str, str | None]] = []
+
+    def refresh(exact_home: Path) -> None:
+        assert exact_home == home.resolve()
+        assert get_hermes_home() == home.resolve()
+        assert current_secret_scope() is outer_scope
+        assert "FIXTURE_OUTER_VALUE" not in os.environ
+        # Simulate dotenv followed by an authoritative external fixture.
+        os.environ["FIXTURE_ROTATING_VALUE"] = "dotenv-placeholder"
+        os.environ["FIXTURE_ROTATING_VALUE"] = "external-fixture"
+        scope = current_secret_scope()
+        assert scope is not None
+        assert scope is outer_scope
+        seen.append(("refresh", os.environ["HERMES_HOME"], scope.get("FIXTURE_SCOPE_VALUE")))
+
+    try:
+        with pytest.raises(type(raised), match="fixture"):
+            with exact_profile_environment(home, refresh=refresh):
+                seen.append(("execute", str(get_hermes_home()), get_secret("FIXTURE_ROTATING_VALUE")))
+                assert os.environ["FIXTURE_ROTATING_VALUE"] == "external-fixture"
+                raise raised
+    finally:
+        from agent.secret_scope import reset_secret_scope
+
+        reset_secret_scope(token)
+
+    assert [label for label, *_ in seen] == ["refresh", "execute"]
+    assert seen[-1][2] == "external-fixture"
+    assert os.environ["FIXTURE_OUTER_VALUE"] == "outer-fixture"
+    assert os.environ["HERMES_HOME"] == "outer-home"
+    assert os.environ["HERMES_PROFILE"] == "outer-profile"
+    assert current_secret_scope() is None
+
+
+def test_exact_profile_environments_serialize_full_lifecycle_and_reject_cross_home_nesting(
+    profile_homes: tuple[Path, Path]
+) -> None:
+    from agent.secret_scope import exact_profile_environment, get_secret
+
+    home_a, home_b = profile_homes
+    entered_a = threading.Event()
+    release_a = threading.Event()
+    entered_b = threading.Event()
+    observations: list[tuple[str, str | None]] = []
+
+    def worker_a() -> None:
+        with exact_profile_environment(
+            home_a, refresh=lambda _home: os.environ.__setitem__("FIXTURE_OWNER", "alpha")
+        ):
+            entered_a.set()
+            assert release_a.wait(5)
+            observations.append(("alpha", get_secret("FIXTURE_OWNER")))
+
+    def worker_b() -> None:
+        assert entered_a.wait(5)
+        with exact_profile_environment(
+            home_b, refresh=lambda _home: os.environ.__setitem__("FIXTURE_OWNER", "beta")
+        ):
+            entered_b.set()
+            observations.append(("beta", get_secret("FIXTURE_OWNER")))
+
+    first = threading.Thread(target=worker_a)
+    second = threading.Thread(target=worker_b)
+    first.start()
+    second.start()
+    assert entered_a.wait(5)
+    assert not entered_b.wait(0.1), "different home entered before the first lifecycle ended"
+    release_a.set()
+    first.join(5)
+    second.join(5)
+    assert not first.is_alive() and not second.is_alive()
+    assert observations == [("alpha", "alpha"), ("beta", "beta")]
+
+    with exact_profile_environment(home_a):
+        with exact_profile_environment(home_a):
+            assert get_secret("FIXTURE_OWNER") is None
+        with pytest.raises(RuntimeError, match="cannot change HERMES_HOME"):
+            with exact_profile_environment(home_b):
+                pytest.fail("cross-home nesting must fail before entering")
+
+
+def test_run_one_job_retains_exact_scope_through_persistence_delivery_and_teardown(
+    profile_homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cron.scheduler as scheduler
+    from agent.secret_scope import current_secret_scope, get_secret
+
+    home, _ = profile_homes
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: home)
+    phases: list[tuple[str, str | None]] = []
+
+    def refresh(exact_home: Path) -> None:
+        assert exact_home == home.resolve()
+        assert current_secret_scope() is None
+        os.environ["FIXTURE_LIFECYCLE_VALUE"] = "alpha"
+        phases.append(("refresh", os.environ.get("FIXTURE_LIFECYCLE_VALUE")))
+
+    class Agent:
+        def close(self) -> None:
+            phases.append(("teardown", get_secret("FIXTURE_LIFECYCLE_VALUE")))
+
+    def run_job(_job, *, defer_agent_teardown=None):
+        phases.append(("execute", get_secret("FIXTURE_LIFECYCLE_VALUE")))
+        assert defer_agent_teardown is not None
+        defer_agent_teardown.append(Agent())
+        return True, "fixture-output", "fixture-response", None
+
+    monkeypatch.setattr(scheduler, "_refresh_cron_runtime_secrets", refresh)
+    monkeypatch.setattr(scheduler, "claim_dispatch", lambda _job_id: True)
+    monkeypatch.setattr(scheduler, "run_job", run_job)
+    monkeypatch.setattr(
+        scheduler,
+        "save_job_output",
+        lambda _job_id, _output: phases.append(("persist", get_secret("FIXTURE_LIFECYCLE_VALUE"))) or "fixture-path",
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "_deliver_result",
+        lambda *_args, **_kwargs: phases.append(("deliver", get_secret("FIXTURE_LIFECYCLE_VALUE"))),
+    )
+    monkeypatch.setattr(scheduler, "mark_job_run", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("agent.auxiliary_client.cleanup_stale_async_clients", lambda: None)
+
+    assert scheduler.run_one_job({"id": "fixture-job", "name": "fixture"}) is True
+    assert phases == [
+        ("refresh", "alpha"),
+        ("execute", "alpha"),
+        ("persist", "alpha"),
+        ("deliver", "alpha"),
+        ("teardown", "alpha"),
+    ]
+    assert current_secret_scope() is None
+
+
+def test_no_agent_child_uses_exact_scope_and_structural_globals_only(
+    profile_homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cron.scheduler as scheduler
+
+    home, _ = profile_homes
+    script = home / "scripts" / "inspect.sh"
+    script.write_text(
+        "printf 'home=%s\\n' \"$HERMES_HOME\"\n"
+        "printf 'profile=%s\\n' \"$HERMES_PROFILE\"\n"
+        "printf 'exact=%s\\n' \"$FIXTURE_EXACT_VALUE\"\n"
+        "if [ -z \"${FOREIGN_PROFILE_PRIVATE_MATERIAL+x}\" ]; then printf 'foreign=absent\\n'; else printf 'foreign=present\\n'; fi\n"
+        "printf 'managed=%s\\n' \"$FIXTURE_MANAGED_VALUE\"\n"
+        "printf 'model=%s\\n' \"$HERMES_MODEL\"\n"
+        "printf 'config=%s\\n' \"$FIXTURE_CONFIG_INPUT\"\n"
+        "printf 'skill=%s\\n' \"$FIXTURE_SKILL_INPUT\"\n"
+        "printf 'runtime_pointer=%s\\n' \"${AWS_SHARED_CREDENTIALS_FILE:+present}\"\n"
+        "printf 'path=%s\\n' \"${PATH:+present}\"\n"
+        "printf 'srcroot=%s\\n' \"${HERMES_PYTHON_SRC_ROOT:+present}\"\n"
+    )
+    managed = home.parent.parent / "managed"
+    managed.mkdir()
+    (managed / ".env").write_text("FIXTURE_MANAGED_VALUE=managed-fixture\n")
+    (home / ".env").write_text("FIXTURE_EXACT_VALUE=dotenv-placeholder\nFIXTURE_MANAGED_VALUE=user-fixture\n")
+    (home / "config.yaml").write_text(
+        "fixture: ${FIXTURE_CONFIG_INPUT}\n", encoding="utf-8"
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "foreign-profile")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.setenv("HERMES_PYTHON_SRC_ROOT", str(home.parent.parent / "src"))
+    monkeypatch.setenv("HERMES_MODEL", "fixture-model")
+    monkeypatch.setenv("FIXTURE_CONFIG_INPUT", "config-fixture")
+    monkeypatch.setenv("FIXTURE_SKILL_INPUT", "skill-fixture")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "/fixture/aws-credentials")
+    monkeypatch.setenv("FOREIGN_PROFILE_PRIVATE_MATERIAL", "foreign-fixture")
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: home)
+    from tools.env_passthrough import clear_env_passthrough, register_env_passthrough
+
+    register_env_passthrough(["FIXTURE_SKILL_INPUT"])
+
+    def refresh(exact_home: Path) -> None:
+        from hermes_cli.env_loader import load_hermes_dotenv
+
+        load_hermes_dotenv(hermes_home=exact_home)
+        os.environ["FIXTURE_EXACT_VALUE"] = "external-fixture"
+
+    monkeypatch.setattr(scheduler, "_refresh_cron_runtime_secrets", refresh)
+    try:
+        result = scheduler.run_job(
+            {"id": "fixture-child", "name": "fixture", "no_agent": True, "script": "inspect.sh"}
+        )
+    finally:
+        clear_env_passthrough()
+
+    assert result[0] is True
+    assert result[2].splitlines() == [
+        f"home={home.resolve()}",
+        "profile=alpha",
+        "exact=external-fixture",
+        "foreign=absent",
+        "managed=managed-fixture",
+        "model=fixture-model",
+        "config=config-fixture",
+        "skill=skill-fixture",
+        "runtime_pointer=present",
+        "path=present",
+        "srcroot=present",
+    ]
+
+
+def test_no_agent_refresh_report_failure_aborts_before_child_launch(
+    profile_homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cron.scheduler as scheduler
+    from agent.secret_sources.base import ErrorKind, FetchResult
+    from agent.secret_sources.registry import ApplyReport, SourceReport
+    from hermes_cli import env_loader
+
+    home, _ = profile_homes
+    (home / "scripts" / "never.sh").write_text("printf 'should-not-run\\n'\n")
+    (home / "config.yaml").write_text("secrets:\n  fixture:\n    enabled: true\n")
+    stale_name = "FIXTURE_PRIOR_EXTERNAL_VALUE"
+    monkeypatch.setenv(stale_name, "stale-fixture")
+    env_loader._APPLIED_HOMES.add(str(home.resolve()))
+    env_loader._EXTERNAL_NAMES_BY_HOME[str(home.resolve())] = {stale_name}
+    env_loader._SECRET_SOURCES[stale_name] = "fixture"
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: home)
+    monkeypatch.setattr("agent.secret_sources.registry.invalidate_caches", lambda _home: None)
+    monkeypatch.setattr(
+        env_loader,
+        "_load_secrets_config",
+        lambda *_args, **_kwargs: {"fixture": {"enabled": True}},
+    )
+
+    def failed_report(*_args, **_kwargs):
+        assert stale_name not in os.environ
+        return ApplyReport(
+            sources=[
+                SourceReport(
+                    name="fixture",
+                    label="Fixture",
+                    result=FetchResult(
+                        error="fixture unavailable", error_kind=ErrorKind.NETWORK
+                    ),
+                )
+            ]
+        )
+
+    monkeypatch.setattr("agent.secret_sources.registry.apply_all", failed_report)
+    with patch("cron.scheduler.subprocess.run") as child:
+        result = scheduler.run_job(
+            {"id": "fixture-failure", "no_agent": True, "script": "never.sh"}
+        )
+
+    assert result == (False, "", "", "exact-profile secret refresh failed")
+    child.assert_not_called()
+    assert str(home.resolve()) not in env_loader._APPLIED_HOMES
+    assert str(home.resolve()) not in env_loader._EXTERNAL_NAMES_BY_HOME
+    assert env_loader.get_secret_source(stale_name) is None
+
+
+def test_exact_profile_capture_admits_only_explicit_runtime_inputs(
+    profile_homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent.secret_scope import exact_profile_environment
+    from tools.env_passthrough import clear_env_passthrough, register_env_passthrough
+
+    home, _ = profile_homes
+    (home / "config.yaml").write_text(
+        "model: ${FIXTURE_CONFIG_MODEL}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HERMES_MODEL", "fixture-scheduler-model")
+    monkeypatch.setenv("FIXTURE_CONFIG_MODEL", "fixture-config-model")
+    monkeypatch.setenv("FIXTURE_SKILL_TOKEN", "fixture-skill-token")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "/fixture/aws-credentials")
+    monkeypatch.setenv("FOREIGN_PROFILE_API_KEY", "must-not-enter")
+    register_env_passthrough(["FIXTURE_SKILL_TOKEN"])
+    try:
+        with exact_profile_environment(home, refresh=lambda _home: None) as scope:
+            assert os.environ["HERMES_MODEL"] == "fixture-scheduler-model"
+            assert os.environ["FIXTURE_CONFIG_MODEL"] == "fixture-config-model"
+            assert os.environ["FIXTURE_SKILL_TOKEN"] == "fixture-skill-token"
+            assert os.environ["AWS_SHARED_CREDENTIALS_FILE"] == "/fixture/aws-credentials"
+            assert "FOREIGN_PROFILE_API_KEY" not in os.environ
+            with pytest.raises(TypeError):
+                scope["FOREIGN_PROFILE_API_KEY"] = "mutation"  # type: ignore[index]
+    finally:
+        clear_env_passthrough()
+
+
+def test_equivalent_same_home_callers_share_snapshot_until_last_exit(
+    profile_homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent.secret_scope import exact_profile_environment, get_secret
+
+    home, _ = profile_homes
+    monkeypatch.setenv("FIXTURE_BASELINE", "outer")
+    first_entered = threading.Event()
+    second_entered = threading.Event()
+    first_exited = threading.Event()
+    release_first = threading.Event()
+    release_second = threading.Event()
+    refreshes: list[Path] = []
+    scope_ids: list[int] = []
+
+    def refresh(exact_home: Path) -> None:
+        refreshes.append(exact_home)
+        os.environ["FIXTURE_SHARED_SECRET"] = "exact"
+
+    def first() -> None:
+        with exact_profile_environment(home, refresh=refresh, strict=True):
+            first_entered.set()
+            assert second_entered.wait(5)
+            assert release_first.wait(5)
+        first_exited.set()
+
+    def second() -> None:
+        assert first_entered.wait(5)
+        with exact_profile_environment(home, refresh=refresh, strict=True) as scope:
+            scope_ids.append(id(scope))
+            second_entered.set()
+            assert first_exited.wait(5)
+            assert get_secret("FIXTURE_SHARED_SECRET") == "exact"
+            assert os.environ["FIXTURE_SHARED_SECRET"] == "exact"
+            assert "FIXTURE_BASELINE" not in os.environ
+            assert release_second.wait(5)
+
+    threads = [threading.Thread(target=first), threading.Thread(target=second)]
+    for thread in threads:
+        thread.start()
+    assert second_entered.wait(5), "equivalent same-home caller was serialized"
+    release_first.set()
+    assert first_exited.wait(5)
+    assert os.environ["FIXTURE_SHARED_SECRET"] == "exact"
+    release_second.set()
+    for thread in threads:
+        thread.join(5)
+        assert not thread.is_alive()
+    assert refreshes == [home.resolve()]
+    assert len(scope_ids) == 1
+    assert os.environ["FIXTURE_BASELINE"] == "outer"
+    assert "FIXTURE_SHARED_SECRET" not in os.environ
+
+
+@pytest.mark.parametrize(
+    ("second_strict", "second_model"),
+    [(False, "same-model"), (True, "different-model")],
+)
+def test_same_home_incompatible_contracts_serialize(
+    profile_homes: tuple[Path, Path], second_strict: bool, second_model: str
+) -> None:
+    from agent.secret_scope import exact_profile_environment
+
+    home, _ = profile_homes
+    first_entered = threading.Event()
+    second_entered = threading.Event()
+    release_first = threading.Event()
+
+    def worker(strict: bool, model: str, entered: threading.Event) -> None:
+        with exact_profile_environment(
+            home,
+            refresh=lambda _home: None,
+            strict=strict,
+            runtime_inputs={"HERMES_MODEL": model},
+        ):
+            entered.set()
+            if entered is first_entered:
+                assert release_first.wait(5)
+
+    first = threading.Thread(target=worker, args=(True, "same-model", first_entered))
+    second = threading.Thread(
+        target=worker, args=(second_strict, second_model, second_entered)
+    )
+    first.start()
+    assert first_entered.wait(5)
+    second.start()
+    assert not second_entered.wait(0.1)
+    release_first.set()
+    first.join(5)
+    second.join(5)
+    assert not first.is_alive() and not second.is_alive()
+    assert second_entered.is_set()

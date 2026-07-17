@@ -7794,7 +7794,7 @@ class TestDesktopCronTicker:
         with self._client():
             assert called.wait(3.0), "expected cron tick for explicit desktop owner"
 
-    def test_ticker_skipped_for_default_gateway_owner(
+    def test_ticker_skipped_for_explicit_gateway_owner(
         self, monkeypatch, _isolate_hermes_home
     ):
         import threading
@@ -7803,6 +7803,10 @@ class TestDesktopCronTicker:
         called = threading.Event()
         monkeypatch.setattr(sched, "tick", lambda *a, **k: called.set())
         monkeypatch.setenv("HERMES_DESKTOP", "1")
+        (Path(os.environ["HERMES_HOME"]) / "config.yaml").write_text(
+            "cron:\n  scheduler_owner: gateway\n",
+            encoding="utf-8",
+        )
 
         with self._client():
             assert not called.wait(0.5), "gateway owner must suppress Desktop ticker"
