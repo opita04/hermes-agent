@@ -207,6 +207,73 @@ def test_restart_marks_interrupted_execution_unknown_without_requeue(tmp_path):
     assert [r["status"] for r in records] == ["unknown"]
 
 
+def test_imported_primary_store_routes_jobs_and_executions_to_active_exact_home(tmp_path):
+    """Late exact-home switching must isolate both cron stores and recovery."""
+    primary = tmp_path / "primary"
+    secondary = tmp_path / "secondary"
+    repo = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env["HERMES_HOME"] = str(primary)
+    env["PYTHONPATH"] = str(repo)
+    script = r'''
+import json, os, sqlite3, sys
+from pathlib import Path
+from cron import jobs
+from cron import executions
+
+primary, secondary = map(Path, sys.argv[1:3])
+jobs.save_jobs([{"id": "primary-job", "enabled": True}])
+old = executions.create_execution("primary-job", source="builtin")
+with sqlite3.connect(primary / "cron" / "executions.db") as conn:
+    conn.execute(
+        "UPDATE executions SET process_id=?, pid=?, process_started_at=? WHERE id=?",
+        ("dead-import", 99999999, -1, old["id"]),
+    )
+
+os.environ["HERMES_HOME"] = str(secondary)
+jobs.save_jobs([{"id": "secondary-job", "enabled": True}])
+current = executions.create_execution("secondary-job", source="builtin")
+executions.finish_execution(current["id"], success=True)
+secondary_result = {
+    "jobs": [job["id"] for job in jobs.load_jobs()],
+    "executions": [row["job_id"] for row in executions.list_executions(limit=20)],
+    "recovered": executions.recover_interrupted_executions(),
+}
+
+os.environ["HERMES_HOME"] = str(primary)
+primary_result = {
+    "jobs": [job["id"] for job in jobs.load_jobs()],
+    "executions": [row["job_id"] for row in executions.list_executions(limit=20)],
+    "recovered": executions.recover_interrupted_executions(),
+    "status": executions.latest_execution("primary-job")["status"],
+}
+print(json.dumps({"primary": primary_result, "secondary": secondary_result}))
+'''
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(primary), str(secondary)],
+        cwd=repo,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
+    observed = json.loads(result.stdout)
+    assert observed["secondary"] == {
+        "jobs": ["secondary-job"],
+        "executions": ["secondary-job"],
+        "recovered": 0,
+    }
+    assert observed["primary"] == {
+        "jobs": ["primary-job"],
+        "executions": ["primary-job"],
+        "recovered": 1,
+        "status": "unknown",
+    }
+    assert (primary / "cron" / "executions.db").is_file()
+    assert (secondary / "cron" / "executions.db").is_file()
+
+
 def test_generic_submit_failure_finishes_attempt_and_releases_guard(monkeypatch):
     import cron.scheduler as scheduler
 
