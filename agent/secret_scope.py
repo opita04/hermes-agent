@@ -23,8 +23,12 @@ Design rationale lives in ``docs/design/multiplexing-gateway.md`` (Workstream A)
 from __future__ import annotations
 
 import os
+import re
+import threading
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from pathlib import Path
+from types import MappingProxyType
 from typing import Dict, Mapping, Optional
 
 
@@ -55,6 +59,15 @@ def is_multiplex_active() -> bool:
 _SECRET_SCOPE: ContextVar[Optional[Mapping[str, str]]] = ContextVar(
     "_SECRET_SCOPE", default=None
 )
+
+# ``os.environ`` is process-global. Any exact-profile process view must exclude
+# all other profile-aware work for its complete refresh-to-teardown lifetime.
+_PROFILE_ENV_LOCK = threading.RLock()
+_PROFILE_ENV_CHANGED = threading.Condition(_PROFILE_ENV_LOCK)
+_PROFILE_ENV_HOME: ContextVar[Optional[str]] = ContextVar(
+    "_PROFILE_ENV_HOME", default=None
+)
+_PROFILE_ENV_STATE: Optional[dict] = None
 
 
 class UnscopedSecretError(RuntimeError):
@@ -99,7 +112,10 @@ _GLOBAL_ENV_EXACT = frozenset({
     "HERMES_HOME", "HERMES_PROFILE", "HERMES_GATEWAY_LOCK_DIR",
     "HERMES_MAX_ITERATIONS", "HERMES_MAX_TOKENS", "HERMES_API_TIMEOUT",
     "HERMES_REDACT_SECRETS", "HERMES_NOUS_TIMEOUT_SECONDS",
-    "_HERMES_GATEWAY",
+    "_HERMES_GATEWAY", "HERMES_DESKTOP", "HERMES_MANAGED_DIR",
+    "HERMES_REAL_HOME", "HERMES_CONFIG", "HERMES_ENV",
+    "HERMES_OPTIONAL_SKILLS", "HERMES_PYTHON_SRC_ROOT", "HERMES_BUNDLES_DIR",
+    "PYTHONDONTWRITEBYTECODE", "PYTHONHASHSEED", "PYTHONUTF8",
     # OS / interpreter
     "PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "PWD", "SHELL", "TMPDIR",
     "VIRTUAL_ENV", "PYTHONPATH", "SSL_CERT_FILE",
@@ -112,12 +128,82 @@ _GLOBAL_ENV_PREFIXES = (
     "TERMINAL_",          # terminal/sandbox backend settings
 )
 
+_SCHEDULER_RUNTIME_ENV = frozenset({
+    "HERMES_MODEL",
+    "HERMES_PREFILL_MESSAGES_FILE",
+    "HERMES_CRON_SCRIPT_TIMEOUT",
+    "HERMES_CRON_SESSION_DB_TIMEOUT",
+    "HERMES_CRON_TIMEOUT",
+    "HERMES_CRON_MAX_PARALLEL",
+})
+_CREDENTIAL_FILE_ENV = frozenset({
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "VERTEX_CREDENTIALS_PATH",
+    "GITHUB_APP_PRIVATE_KEY_PATH",
+})
+_CONFIG_ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
 
 def _is_global_env(name: str) -> bool:
     """Return True for genuinely process-global (non-profile-secret) env vars."""
     if name in _GLOBAL_ENV_EXACT:
         return True
     return any(name.startswith(p) for p in _GLOBAL_ENV_PREFIXES)
+
+
+def structural_process_env(source: Mapping[str, str] | None = None) -> Dict[str, str]:
+    """Return the narrow non-profile process/deployment environment."""
+    process_env = os.environ if source is None else source
+    return {
+        key: value
+        for key, value in process_env.items()
+        if _is_global_env(key)
+    }
+
+
+def _config_referenced_env_names(hermes_home: Path, source: Mapping[str, str]) -> set[str]:
+    """Return environment names explicitly referenced by exact-home config."""
+    paths = [hermes_home / "config.yaml"]
+    managed_dir = source.get("HERMES_MANAGED_DIR", "").strip()
+    if managed_dir:
+        paths.append(Path(managed_dir).expanduser() / "config.yaml")
+    names: set[str] = set()
+    for path in paths:
+        try:
+            names.update(_CONFIG_ENV_REF_RE.findall(path.read_text(encoding="utf-8")))
+        except (FileNotFoundError, OSError, UnicodeDecodeError):
+            continue
+    return names
+
+
+def capture_profile_runtime_inputs(
+    hermes_home: Path, source: Mapping[str, str] | None = None
+) -> Mapping[str, str]:
+    """Capture only explicit process inputs accepted by an exact-home run."""
+    process_env = os.environ if source is None else source
+    names = set(_SCHEDULER_RUNTIME_ENV) | set(_CREDENTIAL_FILE_ENV)
+    names.update(_config_referenced_env_names(Path(hermes_home), process_env))
+    try:
+        from tools.env_passthrough import get_all_passthrough
+
+        names.update(get_all_passthrough())
+    except Exception:
+        pass
+    captured = structural_process_env(process_env)
+    captured.update((name, process_env[name]) for name in names if name in process_env)
+    return MappingProxyType(dict(captured))
+
+
+def profile_subprocess_env() -> Dict[str, str]:
+    """Construct a child env from the exact scope plus structural globals."""
+    env = structural_process_env()
+    scope = current_secret_scope()
+    if scope is not None:
+        env.update({str(key): str(value) for key, value in scope.items()})
+    return env
 
 
 def get_secret(name: str, default: Optional[str] = None) -> Optional[str]:
@@ -202,4 +288,145 @@ def build_profile_secret_scope(hermes_home: Path) -> Dict[str, str]:
     from ``os.environ`` directly, so the scope holds only profile secrets.
     """
     return load_env_file(Path(hermes_home) / ".env")
+
+
+@contextmanager
+def exact_profile_environment(
+    hermes_home: Path,
+    *,
+    refresh=None,
+    strict: bool = False,
+    runtime_inputs: Mapping[str, str] | None = None,
+):
+    """Install one exact profile env/scope for a complete execution lifetime.
+
+    Equivalent same-home callers share one immutable refreshed snapshot. The
+    original process environment is restored only after the final sharer exits.
+    Different homes, strictness, or explicit input snapshots serialize.
+    """
+    from hermes_constants import (
+        reset_hermes_home_override,
+        set_hermes_home_override,
+    )
+
+    global _PROFILE_ENV_STATE
+
+    canonical_path = Path(hermes_home).expanduser().resolve()
+    canonical_home = str(canonical_path)
+    active_home = _PROFILE_ENV_HOME.get()
+    if active_home is not None and active_home != canonical_home:
+        raise RuntimeError("nested profile environment cannot change HERMES_HOME")
+    if active_home == canonical_home:
+        scope = current_secret_scope()
+        if scope is None:
+            raise RuntimeError("active profile environment has no secret scope")
+        yield scope
+        return
+
+    supplied_inputs = dict(runtime_inputs) if runtime_inputs is not None else None
+    if supplied_inputs is not None:
+        supplied_inputs["HERMES_HOME"] = canonical_home
+        if canonical_path.parent.name == "profiles":
+            supplied_inputs["HERMES_PROFILE"] = canonical_path.name
+        else:
+            supplied_inputs.pop("HERMES_PROFILE", None)
+    home_token = None
+    env_home_token = None
+    secret_token = None
+    scope: Mapping[str, str]
+
+    with _PROFILE_ENV_CHANGED:
+        while True:
+            requested_inputs = MappingProxyType(
+                dict(supplied_inputs)
+                if supplied_inputs is not None
+                else dict(capture_profile_runtime_inputs(canonical_path))
+            )
+            state = _PROFILE_ENV_STATE
+            if state is None:
+                outer_env = dict(os.environ)
+                home_token = set_hermes_home_override(canonical_home)
+                env_home_token = _PROFILE_ENV_HOME.set(canonical_home)
+                try:
+                    exact_env = dict(requested_inputs)
+                    exact_env["HERMES_HOME"] = canonical_home
+                    if canonical_path.parent.name == "profiles":
+                        exact_env["HERMES_PROFILE"] = canonical_path.name
+                    else:
+                        outer_home = outer_env.get("HERMES_HOME", "").strip()
+                        try:
+                            outer_home_matches = bool(
+                                outer_home
+                                and Path(outer_home).expanduser().resolve() == canonical_path
+                            )
+                        except OSError:
+                            outer_home_matches = False
+                        if not outer_home_matches:
+                            exact_env.pop("HERMES_PROFILE", None)
+                    os.environ.clear()
+                    os.environ.update(exact_env)
+
+                    if refresh is None:
+                        os.environ.update(load_env_file(canonical_path / ".env"))
+                    else:
+                        refresh(canonical_path)
+
+                    scope = MappingProxyType({
+                        key: value
+                        for key, value in os.environ.items()
+                        if not _is_global_env(key)
+                    })
+                    final_contract = dict(capture_profile_runtime_inputs(canonical_path))
+                    _PROFILE_ENV_STATE = {
+                        "home": canonical_home,
+                        "strict": bool(strict),
+                        "contract": final_contract,
+                        "scope": scope,
+                        "outer_env": outer_env,
+                        "refs": 1,
+                    }
+                except BaseException:
+                    os.environ.clear()
+                    os.environ.update(outer_env)
+                    if env_home_token is not None:
+                        _PROFILE_ENV_HOME.reset(env_home_token)
+                    if home_token is not None:
+                        reset_hermes_home_override(home_token)
+                    _PROFILE_ENV_CHANGED.notify_all()
+                    raise
+                break
+
+            if (
+                state["home"] == canonical_home
+                and state["strict"] == bool(strict)
+                and state["contract"] == dict(requested_inputs)
+            ):
+                state["refs"] += 1
+                scope = state["scope"]
+                home_token = set_hermes_home_override(canonical_home)
+                env_home_token = _PROFILE_ENV_HOME.set(canonical_home)
+                break
+
+            _PROFILE_ENV_CHANGED.wait()
+
+    secret_token = set_secret_scope(scope)
+    try:
+        yield scope
+    finally:
+        if secret_token is not None:
+            reset_secret_scope(secret_token)
+        if env_home_token is not None:
+            _PROFILE_ENV_HOME.reset(env_home_token)
+        if home_token is not None:
+            reset_hermes_home_override(home_token)
+        with _PROFILE_ENV_CHANGED:
+            state = _PROFILE_ENV_STATE
+            if state is None or state["home"] != canonical_home:
+                raise RuntimeError("exact profile environment lifetime lost its active state")
+            state["refs"] -= 1
+            if state["refs"] == 0:
+                os.environ.clear()
+                os.environ.update(state["outer_env"])
+                _PROFILE_ENV_STATE = None
+                _PROFILE_ENV_CHANGED.notify_all()
 

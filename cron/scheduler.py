@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import wraps
 
 # fcntl is Unix-only; on Windows use msvcrt for file locking
 try:
@@ -2131,9 +2132,9 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
     Shell support lets ``no_agent=True`` jobs ship classic bash watchdogs
     (the `memory-watchdog.sh` pattern) without wrapping them in Python.
 
-    Subprocess environment is passed through ``_sanitize_subprocess_env`` so
-    provider credentials and other Hermes-managed secrets are not inherited
-    (SECURITY.md §2.3), matching terminal and MCP child processes.
+    Subprocess environment is built from the exact active profile scope plus
+    structural globals, so scripts see only the current profile's resolved
+    credentials and never inherit another profile's Hermes-managed secrets.
 
     Args:
         script_path: Path to the script.  Relative paths are resolved
@@ -2198,7 +2199,7 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
         argv = [python_exe, str(path)]
 
     try:
-        from tools.environments.local import _sanitize_subprocess_env
+        from agent.secret_scope import profile_subprocess_env
 
         popen_kwargs = {}
         if sys.platform == "win32":
@@ -2207,7 +2208,7 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
                 "encoding": "utf-8",
                 "errors": "replace",
             }
-        env = _sanitize_subprocess_env(os.environ.copy())
+        env = profile_subprocess_env()
         env.update(env_overlay)
         result = subprocess.run(
             argv,
@@ -2659,16 +2660,42 @@ def _guard_job_credential_exfil(job: dict) -> None:
         raise RuntimeError(f"Cron job '{job_id}' blocked for safety: {err}")
 
 
-def _refresh_cron_runtime_secrets() -> None:
+def _refresh_cron_runtime_secrets(hermes_home: Path | None = None) -> None:
     """Refresh dotenv and configured external secrets for the active home."""
     from hermes_cli.env_loader import load_hermes_dotenv, reset_secret_source_cache
 
     with _cron_secret_refresh_lock:
-        hermes_home = _get_hermes_home()
+        hermes_home = hermes_home or _get_hermes_home()
         reset_secret_source_cache(hermes_home)
-        load_hermes_dotenv(hermes_home=hermes_home)
+        load_hermes_dotenv(hermes_home=hermes_home, strict_external=True)
 
 
+def _with_exact_cron_environment(*, failure_result):
+    """Hold exact-home env/scope from pre-refresh through caller teardown."""
+    def decorate(func):
+        @wraps(func)
+        def wrapped(*args, **kwargs):
+            from agent.secret_scope import exact_profile_environment
+
+            try:
+                with exact_profile_environment(
+                    _get_hermes_home(),
+                    refresh=_refresh_cron_runtime_secrets,
+                    strict=True,
+                ):
+                    return func(*args, **kwargs)
+            except Exception as exc:
+                logger.error("Cron exact-profile refresh failed closed: %s", exc)
+                return failure_result()
+
+        return wrapped
+
+    return decorate
+
+
+@_with_exact_cron_environment(
+    failure_result=lambda: (False, "", "", "exact-profile secret refresh failed")
+)
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None
 ) -> tuple[bool, str, str, Optional[str]]:
@@ -2716,9 +2743,6 @@ def run_job(
             logger.error("Job '%s': %s", job_id, err)
             return False, "", "", err
 
-        # no_agent returns before the normal agent bootstrap below. Refresh
-        # external sources now, before _run_job_script constructs child env.
-        _refresh_cron_runtime_secrets()
 
         # Apply workdir if configured — lets scripts use predictable relative
         # paths. For no_agent jobs this is just the subprocess cwd (not an
@@ -3022,18 +3046,6 @@ def run_job(
             os.environ["TERMINAL_CWD"] = _job_workdir
             logger.info("Job '%s': using workdir %s", job_id, _job_workdir)
 
-        # Re-read .env and config.yaml fresh every run so provider/key
-        # changes take effect without a gateway restart. Route through
-        # load_hermes_dotenv (not a bare load_dotenv) and reset the secret-
-        # source cache first: startup already applied external secrets and
-        # recorded this HERMES_HOME in _APPLIED_HOMES, so a naive reload would
-        # re-apply only the .env placeholder and never re-resolve a Bitwarden/
-        # BSM-backed secret — leaving cron jobs 401'ing on the placeholder
-        # (#33465). Exact-home invalidation clears both the env-loader guard
-        # and configured backend L1/L2 entries, so a rotation is fetched on
-        # every scheduled run without flushing another profile's cache.
-        # load_hermes_dotenv also handles the utf-8/latin-1 fallback internally.
-        _refresh_cron_runtime_secrets()
 
         delivery_target = _resolve_delivery_target(job)
         if delivery_target:
@@ -3687,7 +3699,7 @@ def _teardown_cron_agent(agent, job_id: str) -> None:
     try:
         if agent is not None:
             agent.close()
-    except (Exception, KeyboardInterrupt) as e:
+    except BaseException as e:  # cleanup must survive caller BaseException
         logger.debug("Job '%s': failed to close agent resources: %s", job_id, e)
     # Each cron run spins up a short-lived worker thread whose event loop
     # dies as soon as the ``ThreadPoolExecutor`` shuts down. Any async
@@ -3700,6 +3712,7 @@ def _teardown_cron_agent(agent, job_id: str) -> None:
         logger.debug("Job '%s': failed to reap stale auxiliary clients: %s", job_id, e)
 
 
+@_with_exact_cron_environment(failure_result=lambda: False)
 def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -> bool:
     """Run ONE due job end-to-end: execute → save output → deliver → mark.
 
@@ -3749,15 +3762,7 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
         # resolve_runtime_provider() raised UnscopedSecretError before model
         # selection, breaking every cron job. Mirrors the per-turn pattern in
         # gateway/run.py (_profile_runtime_scope).
-        from agent.secret_scope import (
-            build_profile_secret_scope,
-            reset_secret_scope,
-            set_secret_scope,
-        )
 
-        _scope_token = set_secret_scope(
-            build_profile_secret_scope(_get_hermes_home())
-        )
         # Defer the cron agent's async-resource teardown until AFTER delivery.
         # run_job normally closes the agent (and reaps stale async clients) in
         # its finally block; doing that before _deliver_result runs means the
@@ -3779,8 +3784,6 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
             for _deferred_agent in _deferred_agents:
                 _teardown_cron_agent(_deferred_agent, job["id"])
             raise
-        finally:
-            reset_secret_scope(_scope_token)
 
         # Everything from here through delivery runs with the agent still live
         # (deferred teardown). Wrap it ALL in a try/finally so that if any step
