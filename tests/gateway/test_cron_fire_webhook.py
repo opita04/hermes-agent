@@ -8,6 +8,8 @@ test_chronos_verify.py.
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -212,6 +214,108 @@ async def test_valid_fire_reservation_blocks_drain_before_body_and_task(
                 await asyncio.sleep(0.01)
 
     assert adapter.active_agent_work_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_executor_queued_fire_releases_generation_reservation(
+    adapter, activate_provider, monkeypatch
+):
+    """Cancellation before worker startup abandons the fire without leaking."""
+    from cron import scheduler_provider as sp
+
+    spy = activate_provider(_SpyProvider())
+    monkeypatch.setattr(
+        "plugins.cron_providers.chronos.verify.get_fire_verifier",
+        lambda: (lambda **kw: {"purpose": "cron_fire"}),
+    )
+    loop = asyncio.get_running_loop()
+    previous_executor = getattr(loop, "_default_executor", None)
+    executor = ThreadPoolExecutor(max_workers=1)
+    blocker_started = threading.Event()
+    release_blocker = threading.Event()
+    loop.set_default_executor(executor)
+    blocker = loop.run_in_executor(
+        None,
+        lambda: (blocker_started.set(), release_blocker.wait(timeout=5)),
+    )
+    assert blocker_started.wait(timeout=2)
+
+    try:
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            response = await cli.post(
+                "/api/cron/fire",
+                headers={"Authorization": "Bearer good"},
+                json={"job_id": "queued"},
+            )
+            assert response.status == 202
+            await asyncio.sleep(0)
+            task = next(iter(adapter._background_tasks))
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+            assert sp.stop_accepting_cron_scheduler_callbacks(spy)
+            assert sp.drain_cron_scheduler_callbacks(spy, 0.2)
+            assert adapter.active_agent_work_count() == 0
+    finally:
+        release_blocker.set()
+        await blocker
+        loop.set_default_executor(previous_executor or ThreadPoolExecutor())
+        executor.shutdown(wait=True)
+
+    await asyncio.sleep(0)
+    assert spy.fired == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_fire_worker_starts_keeps_reservation_until_completion(
+    adapter, activate_provider, monkeypatch
+):
+    """Once the worker owns the handoff, outer cancellation cannot drain early."""
+    from cron import scheduler_provider as sp
+
+    started = threading.Event()
+    release_fire = threading.Event()
+
+    class BlockingProvider:
+        def fire_due(self, job_id, *, adapters=None, loop=None):
+            started.set()
+            release_fire.wait(timeout=5)
+            return True
+
+    provider = activate_provider(BlockingProvider())
+    monkeypatch.setattr(
+        "plugins.cron_providers.chronos.verify.get_fire_verifier",
+        lambda: (lambda **kw: {"purpose": "cron_fire"}),
+    )
+    app = _create_app(adapter)
+    try:
+        async with TestClient(TestServer(app)) as cli:
+            response = await cli.post(
+                "/api/cron/fire",
+                headers={"Authorization": "Bearer good"},
+                json={"job_id": "running"},
+            )
+            assert response.status == 202
+            for _ in range(200):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.005)
+            assert started.is_set()
+            task = next(iter(adapter._background_tasks))
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+            assert sp.stop_accepting_cron_scheduler_callbacks(provider)
+            assert not sp.drain_cron_scheduler_callbacks(provider, 0.05)
+            release_fire.set()
+            assert await asyncio.to_thread(
+                sp.drain_cron_scheduler_callbacks, provider, 2
+            )
+    finally:
+        release_fire.set()
 
 
 @pytest.mark.asyncio
