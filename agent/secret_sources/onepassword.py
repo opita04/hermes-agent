@@ -617,6 +617,16 @@ class OnePasswordSource(SecretSource):
 
         result.secrets = secrets
         result.warnings.extend(fetch_warnings)
+        if cfg.get("_strict_refresh") and fetch_warnings:
+            # ``fetch_onepassword_secrets`` deliberately tolerates individual
+            # reads during ordinary startup.  A cron rotation is atomic: a
+            # partial or all-failed configured pull must not launch with a mix
+            # of old/missing credentials.
+            result.error = (
+                f"{len(fetch_warnings)} configured 1Password secret read"
+                f"{'s' if len(fetch_warnings) != 1 else ''} failed"
+            )
+            result.error_kind = _classify_op_error("; ".join(fetch_warnings))
         return result
 
 

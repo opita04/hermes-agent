@@ -206,8 +206,13 @@ class DiskCache(Generic[K]):
             pass  # best-effort — a disk-cache miss next invocation is fine
 
     def clear(self, home_path: Optional[Path] = None) -> None:
-        """Delete the on-disk cache file if present (idempotent)."""
+        """Delete the on-disk cache file if present (idempotent).
+
+        Unlike ordinary cache reads/writes, invalidation must expose I/O
+        failures to its caller.  The registry keeps normal startup fail-open,
+        while strict refresh uses the exception to avoid reusing stale data.
+        """
         try:
             self.path(home_path).unlink()
-        except (FileNotFoundError, OSError):
+        except FileNotFoundError:
             pass
