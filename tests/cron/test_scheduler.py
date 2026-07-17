@@ -1706,16 +1706,17 @@ class TestRunJobSessionPersistence:
         instead of leaving the startup .env placeholder in place (#33465).
 
         A bare ``load_dotenv`` re-load can't do this: startup already recorded
-        this HERMES_HOME in ``_APPLIED_HOMES``, so the external-secret pull
+        the exact HERMES_HOME in ``_APPLIED_HOMES``, so the external-secret pull
         no-ops and only the placeholder is re-applied. The scheduler must call
-        ``reset_secret_source_cache()`` (forcing the re-pull) and route through
-        ``load_hermes_dotenv`` (which then re-applies external secret sources).
+        ``reset_secret_source_cache(exact_home)`` (forcing backend L1/L2
+        invalidation and a re-pull) before ``load_hermes_dotenv``.
         """
         job = {"id": "bsm-job", "name": "bsm", "prompt": "hello"}
         fake_db = MagicMock()
         call_order = []
 
-        def _record_reset():
+        def _record_reset(home):
+            assert home == tmp_path
             call_order.append("reset")
 
         def _record_load(*args, **kwargs):
@@ -1744,8 +1745,13 @@ class TestRunJobSessionPersistence:
 
         assert success is True
         assert error is None
-        # reset MUST precede the reload, else _APPLIED_HOMES no-ops the re-pull.
-        assert call_order[:2] == ["reset", "load"], call_order
+        # The exact-home reset MUST precede its reload; an earlier bootstrap
+        # load may already be present in the call trace.
+        reset_index = call_order.index("reset")
+        assert call_order[reset_index : reset_index + 2] == [
+            "reset",
+            "load",
+        ], call_order
 
     def test_run_job_clears_stale_auto_delivery_thread_id_between_jobs(self, tmp_path, monkeypatch):
         jobs = [

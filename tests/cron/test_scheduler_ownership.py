@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from types import SimpleNamespace
 
@@ -22,6 +23,12 @@ class _RecordingThread:
 
     def start(self):
         self.started = True
+
+    def join(self, timeout=None):
+        self.join_timeout = timeout
+
+    def is_alive(self):
+        return False
 
 
 def _write_config(home, body: str) -> None:
@@ -114,10 +121,13 @@ def test_gateway_and_desktop_use_same_owner_gate(tmp_path, monkeypatch):
     gateway_provider, gateway_thread = gateway_run._start_gateway_cron_scheduler_if_owned(
         runner, threading.Event(), object()
     )
-    desktop_stop, desktop_thread = web_server._start_desktop_cron_scheduler_if_owned()
+    desktop_provider, desktop_stop, desktop_thread = (
+        web_server._start_desktop_cron_scheduler_if_owned()
+    )
 
     assert gateway_provider is None
     assert gateway_thread is None
+    assert desktop_provider.name == "builtin"
     assert isinstance(desktop_stop, threading.Event)
     assert desktop_thread is _RecordingThread.instances[0]
     assert desktop_thread.started is True
@@ -142,11 +152,66 @@ def test_default_owner_starts_gateway_not_desktop(tmp_path, monkeypatch):
     gateway_provider, gateway_thread = gateway_run._start_gateway_cron_scheduler_if_owned(
         runner, threading.Event(), object()
     )
-    desktop_stop, desktop_thread = web_server._start_desktop_cron_scheduler_if_owned()
+    desktop_provider, desktop_stop, desktop_thread = (
+        web_server._start_desktop_cron_scheduler_if_owned()
+    )
 
     assert gateway_provider.name == "builtin"
     assert gateway_thread is _RecordingThread.instances[0]
     assert gateway_thread.started is True
     assert callable(gateway_thread.kwargs["can_dispatch"])
+    assert desktop_provider is None
     assert desktop_stop is None
     assert desktop_thread is None
+
+
+@pytest.mark.asyncio
+async def test_desktop_teardown_stops_provider_and_awaits_thread_before_restart():
+    from hermes_cli import web_server
+
+    events = []
+    release_join = threading.Event()
+
+    class Provider:
+        def stop(self):
+            events.append("provider.stop")
+
+    class Thread:
+        def join(self, timeout=None):
+            events.append(("thread.join", timeout))
+            release_join.wait(timeout=2)
+
+        def is_alive(self):
+            return not release_join.is_set()
+
+    stop_event = threading.Event()
+    teardown = asyncio.create_task(
+        web_server._stop_desktop_cron_scheduler(
+            Provider(), stop_event, Thread(), timeout=1.25
+        )
+    )
+    await asyncio.sleep(0)
+    assert stop_event.is_set()
+    assert events[0] == "provider.stop"
+    assert not teardown.done()  # restart cannot complete while old owner is live
+
+    release_join.set()
+    assert await teardown is True
+    assert events == ["provider.stop", ("thread.join", 1.25)]
+
+
+def test_desktop_restart_fails_closed_while_prior_thread_is_alive(monkeypatch):
+    from hermes_cli import web_server
+
+    class LingeringThread:
+        def is_alive(self):
+            return True
+
+    monkeypatch.setenv("HERMES_DESKTOP", "1")
+    monkeypatch.setattr(web_server, "_desktop_cron_active_thread", LingeringThread())
+
+    assert web_server._start_desktop_cron_scheduler_if_owned() == (
+        None,
+        None,
+        None,
+    )
