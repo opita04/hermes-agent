@@ -90,10 +90,16 @@ def test_fire_cron_job_scopes_store_and_runtime_home_together(
             captured["jobs_file"] = cron_jobs._current_cron_store().jobs_file
             return True
 
-    monkeypatch.setattr(
-        "cron.scheduler_provider.resolve_cron_scheduler",
-        lambda: RecordingProvider(),
-    )
+    provider = RecordingProvider()
+    from cron import scheduler_provider as sp
+
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: provider)
+    owner_token = set_hermes_home_override(worker_home)
+    try:
+        assert sp.resolve_owned_cron_scheduler("desktop", config={}) is provider
+        assert sp.publish_cron_scheduler_generation(provider)
+    finally:
+        reset_hermes_home_override(owner_token)
 
     outer_token = set_hermes_home_override(default_home)
     try:
@@ -106,6 +112,8 @@ def test_fire_cron_job_scopes_store_and_runtime_home_together(
         assert scheduler._get_hermes_home() == default_home
     finally:
         reset_hermes_home_override(outer_token)
+        sp.stop_accepting_cron_scheduler_callbacks(provider)
+        assert sp.release_cron_scheduler_ownership(provider)
 
 
 def test_profile_call_cannot_retarget_ticker_store_mid_write(

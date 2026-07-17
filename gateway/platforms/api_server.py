@@ -4287,15 +4287,31 @@ class APIServerAdapter(BasePlatformAdapter):
             if not job_id:
                 return web.json_response({"error": "missing job_id"}, status=400)
 
-            from cron.scheduler_provider import resolve_cron_scheduler
-            provider = resolve_cron_scheduler()
+            from cron.scheduler_provider import reserve_active_cron_scheduler
+
+            scheduler_reservation = reserve_active_cron_scheduler()
+            if scheduler_reservation is None:
+                return web.json_response(
+                    {"error": {"code": "scheduler_not_owner"}}, status=503
+                )
 
             loop = asyncio.get_running_loop()
-            # Fire in the background (202 immediately). fire_due claims via the
-            # store CAS, so a retry while this is in flight is de-duped.
-            task = asyncio.create_task(
-                asyncio.to_thread(provider.fire_due, job_id, adapters=None, loop=loop)
-            )
+
+            def _fire_owned_generation():
+                with scheduler_reservation:
+                    return scheduler_reservation.invoke(
+                        lambda provider: provider.fire_due(
+                            job_id, adapters=None, loop=loop
+                        )
+                    )
+
+            # The reservation is acquired before queueing, so teardown drains
+            # this callback even while the executor has not begun provider code.
+            try:
+                task = asyncio.create_task(asyncio.to_thread(_fire_owned_generation))
+            except BaseException:
+                scheduler_reservation.close()
+                raise
             reservation["detached"] = True
             task.add_done_callback(
                 lambda _task: _release_pending_api_work(self, reservation)

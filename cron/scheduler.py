@@ -3806,8 +3806,13 @@ def _notify_provider_jobs_changed() -> None:
     Never raises into the caller.
     """
     try:
-        from cron.scheduler_provider import resolve_cron_scheduler
-        resolve_cron_scheduler().on_jobs_changed()
+        from cron.scheduler_provider import dispatch_active_cron_scheduler
+
+        accepted, _ = dispatch_active_cron_scheduler(
+            lambda provider: provider.on_jobs_changed()
+        )
+        if not accepted:
+            logger.debug("on_jobs_changed ignored: no active owned scheduler generation")
     except Exception as e:
         logger.debug("on_jobs_changed notify failed: %s", e)
 
