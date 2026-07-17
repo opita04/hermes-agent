@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
+from contextvars import ContextVar, Token
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -40,6 +42,9 @@ _APPLIED_HOMES: set[str] = set()
 # Exact-home names last supplied by external sources. Values are deliberately
 # not cached here; names are enough to remove stale process values on refresh.
 _EXTERNAL_NAMES_BY_HOME: dict[str, set[str]] = {}
+_STRICT_SECRETS_CONFIG: ContextVar[dict | None] = ContextVar(
+    "_STRICT_SECRETS_CONFIG", default=None
+)
 
 
 def get_secret_source(env_var: str) -> str | None:
@@ -55,7 +60,9 @@ def get_secret_source(env_var: str) -> str | None:
     return _SECRET_SOURCES.get(env_var)
 
 
-def reset_secret_source_cache(hermes_home: Path | None = None) -> None:
+def reset_secret_source_cache(
+    hermes_home: Path | None = None, *, strict: bool = False
+) -> None:
     """Forget which HERMES_HOME paths have already had external secrets applied.
 
     The first call to ``_apply_external_secret_sources(home_path)`` in a
@@ -82,7 +89,19 @@ def reset_secret_source_cache(hermes_home: Path | None = None) -> None:
         _SECRET_SOURCES.pop(name, None)
     from agent.secret_sources.registry import invalidate_caches
 
-    invalidate_caches(canonical_home)
+    if strict:
+        invalidate_caches(canonical_home, strict=True)
+    else:
+        invalidate_caches(canonical_home)
+
+
+def set_strict_secrets_config(config: dict) -> Token:
+    """Pin one authoritative config artifact for a strict refresh pass."""
+    return _STRICT_SECRETS_CONFIG.set(config)
+
+
+def reset_strict_secrets_config(token: Token) -> None:
+    _STRICT_SECRETS_CONFIG.reset(token)
 
 
 def format_secret_source_suffix(env_var: str) -> str:
@@ -351,7 +370,11 @@ def _apply_external_secret_sources(home_path: Path, *, strict: bool = False) -> 
         return
 
     try:
-        cfg = _load_secrets_config(home_path, strict=strict)
+        cfg = (
+            _STRICT_SECRETS_CONFIG.get()
+            if strict and _STRICT_SECRETS_CONFIG.get() is not None
+            else _load_secrets_config(home_path, strict=strict)
+        )
     except Exception as exc:  # noqa: BLE001 — startup remains fail-open
         if strict:
             raise RuntimeError("external secret configuration refresh failed") from exc
@@ -370,7 +393,7 @@ def _apply_external_secret_sources(home_path: Path, *, strict: bool = False) -> 
         return
 
     try:
-        report = apply_all(cfg, home_path)
+        report = apply_all(cfg, home_path, strict=strict)
     except Exception as exc:  # noqa: BLE001 — startup remains fail-open
         if strict:
             raise RuntimeError("external secret refresh failed") from exc
@@ -411,7 +434,9 @@ def _apply_external_secret_sources(home_path: Path, *, strict: bool = False) -> 
         print(f"  Secret sources: {conflict}", file=sys.stderr)
 
 
-def _load_secrets_config(home_path: Path, *, strict: bool = False) -> dict:
+def _load_secrets_config(
+    home_path: Path, *, strict: bool = False, environ: dict[str, str] | None = None
+) -> dict:
     """Read just the ``secrets:`` section out of config.yaml.
 
     Imported lazily and isolated from the main config loader so a malformed
@@ -419,8 +444,6 @@ def _load_secrets_config(home_path: Path, *, strict: bool = False) -> dict:
     propagates parse/shape failures and therefore cannot reuse stale values.
     """
     config_path = home_path / "config.yaml"
-    if not config_path.exists():
-        return {}
     try:
         import yaml  # type: ignore  # noqa: F401
     except ImportError:
@@ -428,13 +451,84 @@ def _load_secrets_config(home_path: Path, *, strict: bool = False) -> dict:
             raise
         return {}
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            data = fast_safe_load(f) or {}
+        if strict:
+            import yaml
+
+            class _UniqueKeyLoader(yaml.SafeLoader):
+                pass
+
+            def _construct_unique_mapping(loader, node, deep=False):
+                mapping = {}
+                for key_node, value_node in node.value:
+                    key = loader.construct_object(key_node, deep=deep)
+                    if key in mapping:
+                        raise ValueError(f"duplicate configuration key: {key}")
+                    mapping[key] = loader.construct_object(value_node, deep=deep)
+                return mapping
+
+            _UniqueKeyLoader.add_constructor(
+                yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+                _construct_unique_mapping,
+            )
+
+            def _read_strict(path: Path) -> dict:
+                if not path.exists():
+                    return {}
+                with open(path, "r", encoding="utf-8") as f:
+                    parsed = yaml.load(f, Loader=_UniqueKeyLoader) or {}
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"{path} root must be a mapping")
+                return parsed
+
+            from hermes_cli import managed_scope
+            from hermes_cli.config import _deep_merge
+
+            expansion_env = os.environ if environ is None else environ
+
+            def _expand_strict(value):
+                if isinstance(value, str):
+                    return re.sub(
+                        r"\${([^}]+)}",
+                        lambda match: expansion_env.get(match.group(1), match.group(0)),
+                        value,
+                    )
+                if isinstance(value, dict):
+                    return {key: _expand_strict(child) for key, child in value.items()}
+                if isinstance(value, list):
+                    return [_expand_strict(child) for child in value]
+                return value
+
+            data = _expand_strict(_read_strict(config_path))
+            managed_dir = managed_scope.get_managed_dir()
+            if managed_dir is not None:
+                managed = _expand_strict(_read_strict(managed_dir / "config.yaml"))
+                data = _deep_merge(data, managed)
+        else:
+            if not config_path.exists():
+                return {}
+            with open(config_path, "r", encoding="utf-8") as f:
+                data = fast_safe_load(f) or {}
         if not isinstance(data, dict):
             raise ValueError("config root must be a mapping")
         secrets = data.get("secrets") or {}
         if not isinstance(secrets, dict):
             raise ValueError("secrets section must be a mapping")
+        if strict:
+            for source_name, source_cfg in secrets.items():
+                if source_name == "sources":
+                    continue
+                if not isinstance(source_cfg, dict):
+                    raise ValueError(f"secrets.{source_name} must be a mapping")
+            def _reject_unresolved(value, path="secrets"):
+                if isinstance(value, str) and re.search(r"\${[^}]+}", value):
+                    raise ValueError(f"unresolved environment template at {path}")
+                if isinstance(value, dict):
+                    for key, child in value.items():
+                        _reject_unresolved(child, f"{path}.{key}")
+                elif isinstance(value, list):
+                    for index, child in enumerate(value):
+                        _reject_unresolved(child, f"{path}[{index}]")
+            _reject_unresolved(secrets)
         return secrets
     except Exception:  # noqa: BLE001
         if strict:

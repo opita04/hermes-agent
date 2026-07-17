@@ -182,8 +182,13 @@ def _reset_registry_for_tests() -> None:
     _BUILTINS_LOADED = False
 
 
-def invalidate_caches(home_path: Path) -> None:
-    """Best-effort invalidation of every source cache for one exact home."""
+def invalidate_caches(home_path: Path, *, strict: bool = False) -> None:
+    """Invalidate every source cache for one exact home.
+
+    Ordinary startup remains best-effort.  Strict cron refresh propagates the
+    first invalidation failure so a still-fresh L1/L2 value cannot masquerade
+    as a successful rotation.
+    """
     _ensure_builtin_sources()
     for source in _SOURCES.values():
         try:
@@ -193,6 +198,8 @@ def invalidate_caches(home_path: Path) -> None:
                 "Failed to invalidate cache for secret source '%s'", source.name,
                 exc_info=True,
             )
+            if strict:
+                raise
 
 
 # ---------------------------------------------------------------------------
@@ -201,7 +208,7 @@ def invalidate_caches(home_path: Path) -> None:
 
 
 def _fetch_with_timeout(
-    source: SecretSource, cfg: dict, home_path: Path
+    source: SecretSource, cfg: dict, home_path: Path, *, strict: bool = False
 ) -> FetchResult:
     """Run source.fetch() under a wall-clock budget; never raises.
 
@@ -216,7 +223,10 @@ def _fetch_with_timeout(
         max_workers=1, thread_name_prefix=f"secret-src-{source.name}"
     )
     try:
-        future = executor.submit(source.fetch, cfg, home_path)
+        fetch_cfg = dict(cfg)
+        if strict:
+            fetch_cfg["_strict_refresh"] = True
+        future = executor.submit(source.fetch, fetch_cfg, home_path)
         try:
             result = future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
@@ -289,7 +299,8 @@ def _ordered_enabled_sources(secrets_cfg: dict) -> List[SecretSource]:
 
 
 def apply_all(secrets_cfg: dict, home_path: Path,
-              environ: Optional[Dict[str, str]] = None) -> ApplyReport:
+              environ: Optional[Dict[str, str]] = None, *,
+              strict: bool = False) -> ApplyReport:
     """Fetch from every enabled source and apply the merged result to env.
 
     ``environ`` defaults to ``os.environ``; injectable for tests.
@@ -326,7 +337,7 @@ def apply_all(secrets_cfg: dict, home_path: Path,
     for source in ordered:
         cfg = secrets_cfg.get(source.name)
         cfg = cfg if isinstance(cfg, dict) else {}
-        result = _fetch_with_timeout(source, cfg, home_path)
+        result = _fetch_with_timeout(source, cfg, home_path, strict=strict)
         fetches.append((source, cfg, result))
         try:
             for var in source.protected_env_vars(cfg):

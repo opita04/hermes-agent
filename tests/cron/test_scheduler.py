@@ -1715,8 +1715,9 @@ class TestRunJobSessionPersistence:
         fake_db = MagicMock()
         call_order = []
 
-        def _record_reset(home):
+        def _record_reset(home, *, strict=False):
             assert home == tmp_path
+            assert strict is True
             call_order.append("reset")
 
         def _record_load(*args, **kwargs):
@@ -1864,8 +1865,9 @@ class TestRunJobConfigLogging:
             with caplog.at_level(logging.WARNING, logger="cron.scheduler"):
                 run_job(job)
 
-        assert any("failed to load config.yaml" in r.message for r in caplog.records), \
-            f"Expected 'failed to load config.yaml' warning in logs, got: {[r.message for r in caplog.records]}"
+        assert any(
+            "exact-profile refresh failed closed" in r.message for r in caplog.records
+        ), f"Expected strict refresh failure in logs, got: {[r.message for r in caplog.records]}"
 
     def test_bad_prefill_messages_is_logged(self, caplog, tmp_path):
         """When the prefill messages file contains invalid JSON, a warning should be logged."""
@@ -2354,10 +2356,11 @@ class TestRunJobModelResolution:
             mock_agent_cls.return_value = mock_agent
             success, _, _, error = run_job(job)
 
-        # Explicit job model survives the corrupt-config fall-through.
-        assert success is True
-        assert error is None
-        assert mock_agent_cls.call_args.kwargs["model"] == "explicit-model"
+        # Strict cron refresh cannot mix execution with an unreadable
+        # authoritative config artifact, even when the job pins a model.
+        assert success is False
+        assert error == "exact-profile secret refresh failed"
+        mock_agent_cls.assert_not_called()
 
 
 class TestRunJobSkillBacked:

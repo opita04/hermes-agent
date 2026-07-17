@@ -421,3 +421,161 @@ def test_same_home_incompatible_contracts_serialize(
     second.join(5)
     assert not first.is_alive() and not second.is_alive()
     assert second_entered.is_set()
+
+
+def test_strict_refresh_captures_only_configured_bootstrap_and_strips_before_child(
+    profile_homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent.secret_scope import exact_profile_environment, profile_subprocess_env
+
+    home, _ = profile_homes
+    (home / "config.yaml").write_text(
+        "secrets:\n"
+        "  bitwarden:\n"
+        "    enabled: true\n"
+        "    access_token_env: ${BWS_ALIAS}\n"
+        "    project_id: fixture-project\n"
+        "  onepassword:\n"
+        "    enabled: true\n"
+        "    env:\n      FIXTURE_MODEL_KEY: op://V/I/F\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BWS_ALIAS", "DYNAMIC_BWS_TOKEN")
+    monkeypatch.setenv("DYNAMIC_BWS_TOKEN", "fixture-bws-token")
+    monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "fixture-service-token")
+    monkeypatch.setenv("OP_SESSION_fixture", "fixture-session-token")
+    monkeypatch.setenv("OP_ACCOUNT", "fixture-account")
+    monkeypatch.setenv("OP_CONNECT_HOST", "https://fixture.invalid")
+    monkeypatch.setenv("OP_CONNECT_TOKEN", "fixture-connect-token")
+    monkeypatch.setenv("FOREIGN_PROFILE_TOKEN", "must-not-enter")
+    seen: dict[str, str | None] = {}
+
+    def refresh(_home: Path) -> None:
+        for name in (
+            "DYNAMIC_BWS_TOKEN",
+            "OP_SERVICE_ACCOUNT_TOKEN",
+            "OP_SESSION_fixture",
+            "OP_ACCOUNT",
+            "OP_CONNECT_HOST",
+            "OP_CONNECT_TOKEN",
+        ):
+            seen[name] = os.environ.get(name)
+        seen["foreign"] = os.environ.get("FOREIGN_PROFILE_TOKEN")
+        os.environ["FIXTURE_MODEL_KEY"] = "resolved-fixture"
+
+    with exact_profile_environment(home, refresh=refresh, strict=True):
+        child = profile_subprocess_env()
+        assert child["FIXTURE_MODEL_KEY"] == "resolved-fixture"
+        for name in seen:
+            if name != "foreign":
+                assert name not in child
+
+    assert all(seen[name] for name in seen if name != "foreign")
+    assert seen["foreign"] is None
+
+
+def test_config_replacement_during_refresh_uses_one_pinned_artifact(
+    profile_homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent.secret_scope import exact_profile_environment
+    from hermes_cli import env_loader
+    from agent.secret_sources.registry import ApplyReport
+
+    home, _ = profile_homes
+    config_path = home / "config.yaml"
+    config_path.write_text(
+        "secrets:\n  bitwarden:\n    enabled: true\n    access_token_env: TOKEN_A\n    project_id: project-a\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TOKEN_A", "fixture-a")
+    monkeypatch.setenv("TOKEN_B", "fixture-b")
+    captured: list[dict] = []
+    monkeypatch.setattr(
+        "agent.secret_sources.registry.apply_all",
+        lambda cfg, *_args, **_kwargs: captured.append(cfg) or ApplyReport(),
+    )
+    monkeypatch.setattr(
+        "agent.secret_sources.registry.invalidate_caches", lambda *_a, **_k: None
+    )
+
+    def refresh(exact_home: Path) -> None:
+        config_path.write_text(
+            "secrets:\n  bitwarden:\n    enabled: true\n    access_token_env: TOKEN_B\n    project_id: project-b\n",
+            encoding="utf-8",
+        )
+        env_loader.load_hermes_dotenv(hermes_home=exact_home, strict_external=True)
+
+    with exact_profile_environment(home, refresh=refresh, strict=True):
+        pass
+
+    assert captured[0]["bitwarden"]["access_token_env"] == "TOKEN_A"
+    assert captured[0]["bitwarden"]["project_id"] == "project-a"
+
+
+def test_cache_invalidation_failure_aborts_before_no_agent_child(
+    profile_homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cron.scheduler as scheduler
+
+    home, _ = profile_homes
+    (home / "config.yaml").write_text("secrets: {}\n", encoding="utf-8")
+    (home / "scripts" / "never.sh").write_text("printf 'never\\n'\n")
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: home)
+    monkeypatch.setattr(
+        "agent.secret_sources.registry.invalidate_caches",
+        lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("fixture unlink")),
+    )
+
+    with patch("cron.scheduler.subprocess.run") as child:
+        result = scheduler.run_job(
+            {"id": "fixture-invalidation", "no_agent": True, "script": "never.sh"}
+        )
+
+    assert result == (False, "", "", "exact-profile secret refresh failed")
+    child.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("resolved", "failures"),
+    [
+        ({}, ["authentication required", "op read timed out"]),
+        ({"FIXTURE_GOOD": "fixture-value"}, ["network unavailable"]),
+    ],
+)
+def test_onepassword_partial_or_all_read_failure_aborts_before_child(
+    profile_homes: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    resolved: dict[str, str],
+    failures: list[str],
+) -> None:
+    import cron.scheduler as scheduler
+    from agent.secret_sources import onepassword as op
+    from agent.secret_sources import registry
+
+    home, _ = profile_homes
+    (home / "config.yaml").write_text(
+        "secrets:\n"
+        "  onepassword:\n"
+        "    enabled: true\n"
+        "    env:\n"
+        "      FIXTURE_GOOD: op://V/I/good\n"
+        "      FIXTURE_BAD: op://V/I/bad\n",
+        encoding="utf-8",
+    )
+    (home / "scripts" / "never.sh").write_text("printf 'never\\n'\n")
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: home)
+    monkeypatch.setattr(op, "find_op", lambda *_a, **_k: Path("/fixture/op"))
+    monkeypatch.setattr(
+        op,
+        "fetch_onepassword_secrets",
+        lambda **_kwargs: (resolved, failures),
+    )
+    registry._reset_registry_for_tests()
+
+    with patch("cron.scheduler.subprocess.run") as child:
+        result = scheduler.run_job(
+            {"id": "fixture-op-failure", "no_agent": True, "script": "never.sh"}
+        )
+
+    assert result == (False, "", "", "exact-profile secret refresh failed")
+    child.assert_not_called()

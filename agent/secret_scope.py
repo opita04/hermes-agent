@@ -180,12 +180,16 @@ def _config_referenced_env_names(hermes_home: Path, source: Mapping[str, str]) -
 
 
 def capture_profile_runtime_inputs(
-    hermes_home: Path, source: Mapping[str, str] | None = None
+    hermes_home: Path,
+    source: Mapping[str, str] | None = None,
+    *,
+    secrets_config: Mapping[str, object] | None = None,
 ) -> Mapping[str, str]:
     """Capture only explicit process inputs accepted by an exact-home run."""
     process_env = os.environ if source is None else source
     names = set(_SCHEDULER_RUNTIME_ENV) | set(_CREDENTIAL_FILE_ENV)
     names.update(_config_referenced_env_names(Path(hermes_home), process_env))
+    names.update(_external_secret_bootstrap_names(secrets_config, process_env))
     try:
         from tools.env_passthrough import get_all_passthrough
 
@@ -195,6 +199,33 @@ def capture_profile_runtime_inputs(
     captured = structural_process_env(process_env)
     captured.update((name, process_env[name]) for name in names if name in process_env)
     return MappingProxyType(dict(captured))
+
+
+def _external_secret_bootstrap_names(
+    secrets_config: Mapping[str, object] | None,
+    source: Mapping[str, str],
+) -> set[str]:
+    """Return only enabled secret-manager auth inputs needed during refresh."""
+    cfg = secrets_config if isinstance(secrets_config, Mapping) else {}
+    names: set[str] = set()
+    bitwarden = cfg.get("bitwarden")
+    if isinstance(bitwarden, Mapping) and bitwarden.get("enabled"):
+        names.add(str(bitwarden.get("access_token_env") or "BWS_ACCESS_TOKEN"))
+    onepassword = cfg.get("onepassword")
+    if isinstance(onepassword, Mapping) and onepassword.get("enabled"):
+        names.update({"OP_SERVICE_ACCOUNT_TOKEN", "OP_ACCOUNT"})
+        names.add(
+            str(
+                onepassword.get("service_account_token_env")
+                or "OP_SERVICE_ACCOUNT_TOKEN"
+            )
+        )
+        names.update(
+            name
+            for name in source
+            if name.startswith("OP_SESSION_") or name.startswith("OP_CONNECT_")
+        )
+    return names
 
 
 def profile_subprocess_env() -> Dict[str, str]:
@@ -337,12 +368,32 @@ def exact_profile_environment(
 
     with _PROFILE_ENV_CHANGED:
         while True:
+            state = _PROFILE_ENV_STATE
+            capture_source = state["outer_env"] if state is not None else os.environ
+            secrets_config = None
+            if strict and refresh is not None:
+                from hermes_cli.env_loader import _load_secrets_config
+
+                secrets_config = _load_secrets_config(
+                    canonical_path,
+                    strict=True,
+                    environ=dict(capture_source),
+                )
             requested_inputs = MappingProxyType(
                 dict(supplied_inputs)
                 if supplied_inputs is not None
-                else dict(capture_profile_runtime_inputs(canonical_path))
+                else dict(
+                    capture_profile_runtime_inputs(
+                        canonical_path,
+                        capture_source,
+                        secrets_config=secrets_config,
+                    )
+                )
             )
-            state = _PROFILE_ENV_STATE
+            requested_contract = {
+                "runtime": dict(requested_inputs),
+                "secrets": secrets_config,
+            }
             if state is None:
                 outer_env = dict(os.environ)
                 home_token = set_hermes_home_override(canonical_home)
@@ -369,18 +420,36 @@ def exact_profile_environment(
                     if refresh is None:
                         os.environ.update(load_env_file(canonical_path / ".env"))
                     else:
-                        refresh(canonical_path)
+                        from hermes_cli.env_loader import (
+                            reset_strict_secrets_config,
+                            set_strict_secrets_config,
+                        )
+
+                        config_token = None
+                        if secrets_config is not None:
+                            config_token = set_strict_secrets_config(secrets_config)
+                        try:
+                            refresh(canonical_path)
+                        finally:
+                            if config_token is not None:
+                                reset_strict_secrets_config(config_token)
+
+                    # Bootstrap auth exists only for the source refresh.  It is
+                    # not part of the model/no-agent child environment.
+                    for name in _external_secret_bootstrap_names(
+                        secrets_config, os.environ
+                    ):
+                        os.environ.pop(name, None)
 
                     scope = MappingProxyType({
                         key: value
                         for key, value in os.environ.items()
                         if not _is_global_env(key)
                     })
-                    final_contract = dict(capture_profile_runtime_inputs(canonical_path))
                     _PROFILE_ENV_STATE = {
                         "home": canonical_home,
                         "strict": bool(strict),
-                        "contract": final_contract,
+                        "contract": requested_contract,
                         "scope": scope,
                         "outer_env": outer_env,
                         "refs": 1,
@@ -399,7 +468,7 @@ def exact_profile_environment(
             if (
                 state["home"] == canonical_home
                 and state["strict"] == bool(strict)
-                and state["contract"] == dict(requested_inputs)
+                and state["contract"] == requested_contract
             ):
                 state["refs"] += 1
                 scope = state["scope"]
