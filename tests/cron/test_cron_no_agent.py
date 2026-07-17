@@ -243,7 +243,7 @@ def test_run_job_no_agent_refreshes_external_secrets_before_subprocess(
     assert success is True
     assert error is None
     assert final_response == "secret-loaded"
-    reset.assert_called_once_with(hermes_env)
+    reset.assert_called_once_with(hermes_env, strict=True)
     load.assert_called_once_with(hermes_home=hermes_env, strict_external=True)
 
 

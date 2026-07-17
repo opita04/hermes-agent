@@ -347,3 +347,72 @@ def test_strict_external_failure_does_not_mark_home_applied_or_reuse_stale_value
     assert str(home) not in env_loader._APPLIED_HOMES
     assert str(home) not in env_loader._EXTERNAL_NAMES_BY_HOME
     assert env_loader.get_secret_source(key) is None
+
+
+def test_strict_secret_config_expands_alias_and_managed_values_win(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    managed = tmp_path / "managed"
+    home.mkdir()
+    managed.mkdir()
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    outer = {"TOKEN_ALIAS": "DYNAMIC_BWS_TOKEN", "PROJECT": "user-project"}
+    (home / "config.yaml").write_text(
+        "secrets:\n"
+        "  bitwarden:\n"
+        "    enabled: true\n"
+        "    access_token_env: ${TOKEN_ALIAS}\n"
+        "    project_id: ${PROJECT}\n",
+        encoding="utf-8",
+    )
+    (managed / "config.yaml").write_text(
+        "secrets:\n  bitwarden:\n    project_id: managed-project\n",
+        encoding="utf-8",
+    )
+
+    cfg = env_loader._load_secrets_config(home, strict=True, environ=outer)
+
+    assert cfg["bitwarden"]["access_token_env"] == "DYNAMIC_BWS_TOKEN"
+    assert cfg["bitwarden"]["project_id"] == "managed-project"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "secrets:\n  bitwarden:\n    enabled: true\n    enabled: false\n",
+        "secrets:\n  onepassword:\n    enabled: true\n    env:\n      FIXTURE: op://V/I/F\n      FIXTURE: op://V/I/G\n",
+    ],
+)
+def test_strict_secret_config_rejects_duplicate_keys(tmp_path, text):
+    (tmp_path / "config.yaml").write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate configuration key"):
+        env_loader._load_secrets_config(tmp_path, strict=True, environ={})
+
+
+def test_strict_secret_config_rejects_unresolved_template(tmp_path):
+    (tmp_path / "config.yaml").write_text(
+        "secrets:\n  bitwarden:\n    enabled: true\n    access_token_env: ${MISSING}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unresolved environment template"):
+        env_loader._load_secrets_config(tmp_path, strict=True, environ={})
+
+
+def test_disk_cache_clear_exposes_unlink_failure(tmp_path, monkeypatch):
+    from agent.secret_sources._cache import DiskCache
+
+    cache = DiskCache("fixture.json", key_serializer=str)
+    path = cache.path(tmp_path)
+    path.parent.mkdir()
+    path.write_text("fixture", encoding="utf-8")
+    original_unlink = Path.unlink
+
+    def fail_unlink(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("fixture unlink denied")
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    with pytest.raises(PermissionError, match="fixture unlink denied"):
+        cache.clear(tmp_path)

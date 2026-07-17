@@ -52,6 +52,52 @@ def _err(code: int, stderr: str):
     return mock.Mock(returncode=code, stdout="", stderr=stderr)
 
 
+@pytest.mark.parametrize(
+    ("secrets", "failures"),
+    [
+        ({}, ["op read failed: authentication required", "op read timed out"]),
+        ({"GOOD_KEY": "fixture-value"}, ["op read failed: network unavailable"]),
+    ],
+)
+def test_source_strict_refresh_reports_all_or_partial_read_failures(
+    tmp_path, monkeypatch, secrets, failures
+):
+    monkeypatch.setattr(op, "find_op", lambda *_a, **_k: Path("/fixture/op"))
+    monkeypatch.setattr(
+        op,
+        "fetch_onepassword_secrets",
+        lambda **_kwargs: (secrets, failures),
+    )
+    source = op.OnePasswordSource()
+
+    strict = source.fetch(
+        {
+            "enabled": True,
+            "_strict_refresh": True,
+            "env": {
+                "GOOD_KEY": "op://V/I/good",
+                "BAD_KEY": "op://V/I/bad",
+            },
+        },
+        tmp_path,
+    )
+    ordinary = source.fetch(
+        {
+            "enabled": True,
+            "env": {
+                "GOOD_KEY": "op://V/I/good",
+                "BAD_KEY": "op://V/I/bad",
+            },
+        },
+        tmp_path,
+    )
+
+    assert strict.error is not None
+    assert strict.ok is False
+    assert ordinary.error is None
+    assert ordinary.warnings == failures
+
+
 # ---------------------------------------------------------------------------
 # Reference validation
 # ---------------------------------------------------------------------------

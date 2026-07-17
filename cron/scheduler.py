@@ -2666,7 +2666,7 @@ def _refresh_cron_runtime_secrets(hermes_home: Path | None = None) -> None:
 
     with _cron_secret_refresh_lock:
         hermes_home = hermes_home or _get_hermes_home()
-        reset_secret_source_cache(hermes_home)
+        reset_secret_source_cache(hermes_home, strict=True)
         load_hermes_dotenv(hermes_home=hermes_home, strict_external=True)
 
 
