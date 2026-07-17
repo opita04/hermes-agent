@@ -39,6 +39,41 @@ def test_execution_transitions_are_durable(monkeypatch, tmp_path):
     assert persisted == [completed]
 
 
+def test_operation_connections_close_on_success_and_baseexception(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    real_connect = executions._connect
+    opened = []
+
+    def tracked_connect():
+        conn = real_connect()
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(executions, "_connect", tracked_connect)
+    record = executions.create_execution("closed", source="builtin")
+    executions.finish_execution(record["id"], success=True)
+
+    pytest = __import__("pytest")
+    assert opened
+    for conn in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            conn.execute("SELECT 1")
+
+    opened.clear()
+    record = executions.create_execution("baseexception", source="builtin")
+
+    def fail_prune(_conn):
+        raise SystemExit("fixture")
+
+    monkeypatch.setattr(executions, "_prune_unlocked", fail_prune)
+    with pytest.raises(SystemExit, match="fixture"):
+        executions.finish_execution(record["id"], success=True)
+    assert opened
+    for conn in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            conn.execute("SELECT 1")
+
+
 def test_terminal_execution_cannot_be_rewritten(monkeypatch, tmp_path):
     executions = _point_ledger(monkeypatch, tmp_path)
     record = executions.create_execution("immutable", source="builtin")
