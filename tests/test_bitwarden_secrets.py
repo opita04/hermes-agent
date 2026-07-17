@@ -388,6 +388,68 @@ def test_fetch_cache_hits(monkeypatch, tmp_path):
     assert call_count["n"] == 1  # cached on second call
 
 
+def test_l1_cache_isolated_by_exact_home(monkeypatch, tmp_path):
+    fake_binary = tmp_path / "bws"
+    fake_binary.write_text("")
+    home_a = tmp_path / "profile-a"
+    home_b = tmp_path / "profile-b"
+    calls = {"n": 0}
+
+    def fake_run(*_args, **_kwargs):
+        calls["n"] += 1
+        payload = _fake_bws_payload([{"key": "K", "value": f"v{calls['n']}"}])
+        return mock.Mock(returncode=0, stdout=payload, stderr="")
+
+    monkeypatch.setattr(bw.subprocess, "run", fake_run)
+    for home in (home_a, home_b):
+        bw.fetch_bitwarden_secrets(
+            access_token="0.t",
+            project_id="p",
+            binary=fake_binary,
+            cache_ttl_seconds=300,
+            home_path=home,
+        )
+
+    assert calls["n"] == 2
+
+
+def test_exact_home_reset_refetches_rotation_and_preserves_other_home(
+    monkeypatch, tmp_path
+):
+    from hermes_cli.env_loader import reset_secret_source_cache
+
+    fake_binary = tmp_path / "bws"
+    fake_binary.write_text("")
+    home_a = tmp_path / "profile-a"
+    home_b = tmp_path / "profile-b"
+    calls = {"n": 0}
+
+    def fake_run(*_args, **_kwargs):
+        calls["n"] += 1
+        payload = _fake_bws_payload([{"key": "K", "value": f"v{calls['n']}"}])
+        return mock.Mock(returncode=0, stdout=payload, stderr="")
+
+    monkeypatch.setattr(bw.subprocess, "run", fake_run)
+
+    def fetch(home):
+        return bw.fetch_bitwarden_secrets(
+            access_token="0.t",
+            project_id="p",
+            binary=fake_binary,
+            cache_ttl_seconds=300,
+            home_path=home,
+        )[0]
+
+    first_a = fetch(home_a)
+    first_b = fetch(home_b)
+    reset_secret_source_cache(home_a)
+    assert fetch(home_b) == first_b
+    rotated_a = fetch(home_a)
+
+    assert calls["n"] == 3
+    assert rotated_a != first_a
+
+
 def test_fetch_server_url_sets_env(monkeypatch, tmp_path):
     """server_url must be plumbed into the subprocess as BWS_SERVER_URL."""
     fake_binary = tmp_path / "bws"
