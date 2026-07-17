@@ -403,7 +403,7 @@ async def test_desktop_stop_failure_still_joins_and_releases_after_death(
     monkeypatch.setattr(
         scheduler_provider,
         "release_cron_scheduler_ownership",
-        lambda value: released.append(value),
+        lambda value: released.append(value) or True,
     )
 
     assert await web_server._stop_desktop_cron_scheduler(
@@ -414,6 +414,42 @@ async def test_desktop_stop_failure_still_joins_and_releases_after_death(
     assert web_server._desktop_cron_active_provider is None
     assert web_server._desktop_cron_active_thread is None
     assert web_server._desktop_cron_active_generation is None
+
+
+@pytest.mark.asyncio
+async def test_desktop_teardown_retains_tracking_when_release_is_refused(monkeypatch):
+    from cron import scheduler_provider
+    from hermes_cli import web_server
+
+    class Provider:
+        def stop(self):
+            return None
+
+    class DeadThread:
+        def join(self, timeout=None):
+            return None
+
+        def is_alive(self):
+            return False
+
+    provider = Provider()
+    thread = DeadThread()
+    web_server._desktop_cron_active_provider = provider
+    web_server._desktop_cron_active_thread = thread
+    web_server._desktop_cron_active_generation = 8
+    monkeypatch.setattr(
+        scheduler_provider, "drain_cron_scheduler_callbacks", lambda *_args: True
+    )
+    monkeypatch.setattr(
+        scheduler_provider, "release_cron_scheduler_ownership", lambda _provider: False
+    )
+
+    assert not await web_server._stop_desktop_cron_scheduler(
+        provider, threading.Event(), thread, timeout=0.01
+    )
+    assert web_server._desktop_cron_active_provider is provider
+    assert web_server._desktop_cron_active_thread is thread
+    assert web_server._desktop_cron_active_generation == 8
 
 
 @pytest.mark.asyncio
@@ -478,7 +514,7 @@ def test_desktop_admission_recovers_timed_out_owner_after_thread_dies(monkeypatc
     monkeypatch.setattr(
         scheduler_provider,
         "release_cron_scheduler_ownership",
-        lambda value: released.append(value),
+        lambda value: released.append(value) or True,
     )
     replacement = object()
     monkeypatch.setattr(
@@ -495,6 +531,74 @@ def test_desktop_admission_recovers_timed_out_owner_after_thread_dies(monkeypatc
     assert restarted[0] is replacement
     assert released == [prior_provider]
     assert web_server._desktop_cron_active_provider is replacement
+
+
+@pytest.mark.asyncio
+async def test_desktop_admission_retries_real_release_after_callback_drain(
+    tmp_path, monkeypatch
+):
+    """A refused real release remains discoverable until its callback closes."""
+    from cron import scheduler_provider as sp
+    from hermes_cli import web_server
+
+    class ControllableThread(_RecordingThread):
+        def start(self):
+            super().start()
+            self.alive = True
+
+        def is_alive(self):
+            return self.alive
+
+    class Provider:
+        def stop(self):
+            return None
+
+    old_provider = Provider()
+    new_provider = Provider()
+    providers = iter((old_provider, new_provider))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_DESKTOP", "1")
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: next(providers))
+    real_thread_class = threading.Thread
+    monkeypatch.setattr(web_server.threading, "Thread", ControllableThread)
+    ControllableThread.instances.clear()
+
+    started_provider, stop_event, old_thread = (
+        web_server._start_desktop_cron_scheduler_if_owned()
+    )
+    assert started_provider is old_provider
+    assert stop_event is not None
+    assert old_thread is not None
+    # Restore the stdlib class before asyncio creates executor workers.
+    monkeypatch.setattr(web_server.threading, "Thread", real_thread_class)
+    reservation = sp.reserve_active_cron_scheduler(home=tmp_path)
+    assert reservation is not None
+    old_thread.alive = False
+
+    assert not await web_server._stop_desktop_cron_scheduler(
+        old_provider, stop_event, old_thread, timeout=0.01
+    )
+    assert web_server._desktop_cron_active_provider is old_provider
+    assert web_server._desktop_cron_active_thread is old_thread
+
+    # The actual ownership primitive refuses release while the callback is live.
+    assert web_server._start_desktop_cron_scheduler_if_owned() == (None, None, None)
+    assert web_server._desktop_cron_active_provider is old_provider
+    assert web_server._desktop_cron_active_thread is old_thread
+    with sp._OWNER_LEASES_LOCK:
+        assert sp._OWNER_LEASES[id(old_provider)].in_flight == 1
+        assert id(new_provider) not in sp._OWNER_LEASES
+
+    reservation.close()
+    monkeypatch.setattr(web_server.threading, "Thread", ControllableThread)
+    restarted = web_server._start_desktop_cron_scheduler_if_owned()
+    assert restarted[0] is new_provider
+    assert web_server._desktop_cron_active_provider is new_provider
+    with sp._OWNER_LEASES_LOCK:
+        assert id(old_provider) not in sp._OWNER_LEASES
+        assert sp._OWNER_LEASES[id(new_provider)].accepting
+        assert len(sp._OWNER_LEASES) == 1
+    monkeypatch.setattr(web_server.threading, "Thread", real_thread_class)
 
 
 @pytest.mark.asyncio
@@ -525,7 +629,7 @@ async def test_generation_aware_teardown_cannot_clear_new_owner(monkeypatch):
     monkeypatch.setattr(
         scheduler_provider,
         "release_cron_scheduler_ownership",
-        lambda value: released.append(value),
+        lambda value: released.append(value) or True,
     )
 
     assert await web_server._stop_desktop_cron_scheduler(

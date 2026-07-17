@@ -177,9 +177,6 @@ def _start_desktop_cron_scheduler_if_owned() -> tuple[
             )
             return None, None, None
         stale_provider = _desktop_cron_active_provider
-        _desktop_cron_active_provider = None
-        _desktop_cron_active_thread = None
-        _desktop_cron_active_generation = None
 
         # Hold the state lock through provider resolution and thread.start(). A
         # second lifespan cannot observe an empty state in either ordering gap.
@@ -192,7 +189,15 @@ def _start_desktop_cron_scheduler_if_owned() -> tuple[
         # Once a later caller proves that ticker dead, it owns releasing the
         # retained exact-home lease before attempting a replacement.
         if stale_provider is not None:
-            release_cron_scheduler_ownership(stale_provider)
+            if not release_cron_scheduler_ownership(stale_provider):
+                _log.warning(
+                    "Desktop cron scheduler not started: prior generation still "
+                    "has callbacks in flight"
+                )
+                return None, None, None
+        _desktop_cron_active_provider = None
+        _desktop_cron_active_thread = None
+        _desktop_cron_active_generation = None
 
         provider = resolve_owned_cron_scheduler("desktop")
         if provider is None:
@@ -287,7 +292,12 @@ async def _stop_desktop_cron_scheduler(
         except BaseException as exc:  # noqa: BLE001
             _log.debug("Desktop cron callback drain error: %s", exc)
 
-    fully_stopped = stopped and callbacks_drained
+    ownership_released = False
+    if stopped and callbacks_drained:
+        from cron.scheduler_provider import release_cron_scheduler_ownership
+
+        ownership_released = release_cron_scheduler_ownership(provider)
+    fully_stopped = stopped and callbacks_drained and ownership_released
     if fully_stopped:
         with _desktop_cron_state_lock:
             if (
@@ -298,14 +308,22 @@ async def _stop_desktop_cron_scheduler(
                 _desktop_cron_active_provider = None
                 _desktop_cron_active_thread = None
                 _desktop_cron_active_generation = None
-        from cron.scheduler_provider import release_cron_scheduler_ownership
-
-        release_cron_scheduler_ownership(provider)
-    if not fully_stopped:
+    elif not stopped:
         _log.warning(
-            "Desktop cron scheduler did not fully stop and drain within %.0fs; "
+            "Desktop cron ticker did not stop within %.0fs; "
             "ownership remains reserved until process exit.",
             timeout,
+        )
+    elif not callbacks_drained:
+        _log.warning(
+            "Desktop cron callbacks did not drain within %.0fs; ownership remains "
+            "reserved for a later recovery attempt.",
+            timeout,
+        )
+    else:
+        _log.warning(
+            "Desktop cron ownership release was refused after drain; tracking is "
+            "retained for a later recovery attempt."
         )
     if cancelled is not None:
         raise cancelled
