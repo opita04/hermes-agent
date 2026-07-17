@@ -13,6 +13,12 @@ hosted agents don't expose). It must:
     background, returning 202.
 """
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+import threading
+from types import SimpleNamespace
+
 import pytest
 from starlette.testclient import TestClient
 
@@ -141,11 +147,8 @@ def test_valid_token_accepts_and_fires(tmp_path, monkeypatch):
     monkeypatch.setattr(web_server, "_find_cron_job_profile", lambda jid: "default")
 
     def record_fire(profile, job_id, reservation):
-        try:
-            fired.append((profile, job_id))
-            return True
-        finally:
-            reservation.close()
+        fired.append((profile, job_id))
+        return True
 
     monkeypatch.setattr(web_server, "_fire_cron_job_for_profile", record_fire)
 
@@ -164,3 +167,153 @@ def test_valid_token_accepts_and_fires(tmp_path, monkeypatch):
         assert sp.release_cron_scheduler_ownership(provider)
     # background task ran the fire for the resolved profile
     assert fired == [("default", "j1")]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_executor_queued_fire_releases_generation_reservation(
+    tmp_path, monkeypatch
+):
+    """Desktop queued cancellation skips provider work and permits drain."""
+    from cron import scheduler_provider as sp
+
+    home = tmp_path / "desktop"
+    fired = []
+
+    class Provider:
+        def fire_due(self, job_id, *, adapters=None, loop=None):
+            fired.append(job_id)
+            return True
+
+    provider = Provider()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: provider)
+    assert sp.resolve_owned_cron_scheduler("desktop", config={}) is provider
+    assert sp.publish_cron_scheduler_generation(provider)
+    monkeypatch.setattr(
+        "plugins.cron_providers.chronos.verify.get_fire_verifier",
+        lambda: (lambda **kw: {"purpose": "cron_fire"}),
+    )
+    monkeypatch.setattr(web_server, "_cron_profile_home", lambda _p: ("default", home))
+
+    async def dashboard_io(_callback, *_args):
+        return "default"
+
+    monkeypatch.setattr(web_server, "_run_cron_dashboard_io", dashboard_io)
+    request = SimpleNamespace(
+        headers={"Authorization": "Bearer good"},
+        json=lambda: asyncio.sleep(0, result={"job_id": "queued"}),
+    )
+    created = []
+    original_create_task = asyncio.create_task
+
+    def capture_task(coro):
+        task = original_create_task(coro)
+        created.append(task)
+        return task
+
+    monkeypatch.setattr(web_server.asyncio, "create_task", capture_task)
+    loop = asyncio.get_running_loop()
+    previous_executor = getattr(loop, "_default_executor", None)
+    executor = ThreadPoolExecutor(max_workers=1)
+    blocker_started = threading.Event()
+    release_blocker = threading.Event()
+    loop.set_default_executor(executor)
+    blocker = loop.run_in_executor(
+        None,
+        lambda: (blocker_started.set(), release_blocker.wait(timeout=5)),
+    )
+    assert blocker_started.wait(timeout=2)
+
+    try:
+        response = await web_server.cron_fire_webhook(request)
+        assert response.status_code == 202
+        await asyncio.sleep(0)
+        assert len(created) == 1
+        created[0].cancel()
+        with suppress(asyncio.CancelledError):
+            await created[0]
+
+        assert sp.stop_accepting_cron_scheduler_callbacks(provider)
+        assert sp.drain_cron_scheduler_callbacks(provider, 0.2)
+    finally:
+        release_blocker.set()
+        await blocker
+        loop.set_default_executor(previous_executor or ThreadPoolExecutor())
+        executor.shutdown(wait=True)
+        sp.stop_accepting_cron_scheduler_callbacks(provider)
+        sp.drain_cron_scheduler_callbacks(provider, 2)
+        sp.release_cron_scheduler_ownership(provider)
+
+    await asyncio.sleep(0)
+    assert fired == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_desktop_fire_starts_keeps_reservation_until_completion(
+    tmp_path, monkeypatch
+):
+    """Desktop task cancellation cannot release worker-owned reservations."""
+    from cron import scheduler_provider as sp
+
+    home = tmp_path / "desktop-running"
+    started = threading.Event()
+    release_fire = threading.Event()
+
+    class Provider:
+        def fire_due(self, job_id, *, adapters=None, loop=None):
+            started.set()
+            release_fire.wait(timeout=5)
+            return True
+
+    provider = Provider()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: provider)
+    assert sp.resolve_owned_cron_scheduler("desktop", config={}) is provider
+    assert sp.publish_cron_scheduler_generation(provider)
+    monkeypatch.setattr(
+        "plugins.cron_providers.chronos.verify.get_fire_verifier",
+        lambda: (lambda **kw: {"purpose": "cron_fire"}),
+    )
+    monkeypatch.setattr(web_server, "_cron_profile_home", lambda _p: ("default", home))
+
+    async def dashboard_io(_callback, *_args):
+        return "default"
+
+    monkeypatch.setattr(web_server, "_run_cron_dashboard_io", dashboard_io)
+    request = SimpleNamespace(
+        headers={"Authorization": "Bearer good"},
+        json=lambda: asyncio.sleep(0, result={"job_id": "running"}),
+    )
+    created = []
+    original_create_task = asyncio.create_task
+
+    def capture_task(coro):
+        task = original_create_task(coro)
+        created.append(task)
+        return task
+
+    monkeypatch.setattr(web_server.asyncio, "create_task", capture_task)
+    try:
+        response = await web_server.cron_fire_webhook(request)
+        assert response.status_code == 202
+        for _ in range(200):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert started.is_set()
+        assert len(created) == 1
+        created[0].cancel()
+        with suppress(asyncio.CancelledError):
+            await created[0]
+
+        assert sp.stop_accepting_cron_scheduler_callbacks(provider)
+        assert not sp.drain_cron_scheduler_callbacks(provider, 0.05)
+        release_fire.set()
+        assert await asyncio.to_thread(
+            sp.drain_cron_scheduler_callbacks, provider, 2
+        )
+    finally:
+        release_fire.set()
+        sp.stop_accepting_cron_scheduler_callbacks(provider)
+        sp.drain_cron_scheduler_callbacks(provider, 2)
+        sp.release_cron_scheduler_ownership(provider)

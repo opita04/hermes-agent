@@ -236,6 +236,44 @@ class CronSchedulerReservation:
         self.close()
 
 
+class CronSchedulerReservationHandoff:
+    """Transfer a reservation from an asyncio task to its executor worker.
+
+    Cancellation owns cleanup only while the worker is still pending. Once the
+    worker starts, it owns the reservation through callback completion even if
+    the awaiting asyncio task is cancelled in the meantime.
+    """
+
+    def __init__(self, reservation: CronSchedulerReservation):
+        self._reservation = reservation
+        self._lock = threading.Lock()
+        self._state = "pending"
+
+    def abandon_if_pending(self, _task: Any = None) -> bool:
+        """Abandon queued work, closing its reservation exactly once."""
+        with self._lock:
+            if self._state != "pending":
+                return False
+            self._state = "abandoned"
+        self._reservation.close()
+        return True
+
+    def run(self, callback: Callable[[CronSchedulerReservation], Any]) -> Any:
+        """Claim worker ownership, or skip invocation if cancellation won."""
+        with self._lock:
+            if self._state == "abandoned":
+                return None
+            if self._state != "pending":
+                raise RuntimeError("cron scheduler reservation handoff already consumed")
+            self._state = "running"
+        try:
+            return callback(self._reservation)
+        finally:
+            with self._lock:
+                self._state = "finished"
+            self._reservation.close()
+
+
 def reserve_active_cron_scheduler(
     *, home: str | os.PathLike[str] | Path | None = None
 ) -> CronSchedulerReservation | None:
