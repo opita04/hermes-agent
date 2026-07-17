@@ -15,9 +15,10 @@ def temp_home(tmp_path, monkeypatch):
     yield tmp_path
 
 
-def test_notify_helper_calls_provider_on_jobs_changed(monkeypatch):
-    """cron.scheduler._notify_provider_jobs_changed resolves the provider and
-    calls on_jobs_changed exactly once."""
+def test_notify_helper_calls_active_owned_provider_on_jobs_changed(
+    tmp_path, monkeypatch
+):
+    """Mutation notifications use the published owned generation exactly once."""
     import cron.scheduler_provider as sp
     import cron.scheduler as sched
 
@@ -34,9 +35,18 @@ def test_notify_helper_calls_provider_on_jobs_changed(monkeypatch):
         def on_jobs_changed(self):
             calls.append(1)
 
-    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: Spy())
-    sched._notify_provider_jobs_changed()
-    assert calls == [1]
+    spy = Spy()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: spy)
+    provider = sp.resolve_owned_cron_scheduler("gateway", config={})
+    assert provider is spy
+    assert sp.publish_cron_scheduler_generation(provider)
+    try:
+        sched._notify_provider_jobs_changed()
+        assert calls == [1]
+    finally:
+        sp.stop_accepting_cron_scheduler_callbacks(provider)
+        assert sp.release_cron_scheduler_ownership(provider)
 
 
 def test_notify_helper_swallows_provider_errors(monkeypatch):

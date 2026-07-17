@@ -212,8 +212,21 @@ def _start_desktop_cron_scheduler_if_owned() -> tuple[
         generation = _desktop_cron_generation
         try:
             thread.start()
+            from cron.scheduler_provider import publish_cron_scheduler_generation
+
+            if not publish_cron_scheduler_generation(provider):
+                raise RuntimeError("Desktop cron generation publication failed")
         except BaseException:
-            release_cron_scheduler_ownership(provider)
+            stop_event.set()
+            try:
+                provider.stop()
+            except BaseException:
+                pass
+            try:
+                thread.join(_DESKTOP_CRON_SHUTDOWN_TIMEOUT)
+            finally:
+                if not thread.is_alive():
+                    release_cron_scheduler_ownership(provider)
             raise
         _desktop_cron_active_provider = provider
         _desktop_cron_active_thread = thread
@@ -239,16 +252,44 @@ async def _stop_desktop_cron_scheduler(
             else None
         )
 
+    from cron.scheduler_provider import stop_accepting_cron_scheduler_callbacks
+
+    stop_accepting_cron_scheduler_callbacks(provider)
     stop_event.set()
     try:
         provider.stop()
-    except BaseException as exc:  # noqa: BLE001 — join must always be attempted
+    except BaseException as exc:  # noqa: BLE001 — cleanup attempts are independent
         _log.debug("Desktop cron provider stop() error: %s", exc)
 
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(None, thread.join, timeout)
+    join_future = loop.run_in_executor(None, thread.join, timeout)
+    cancelled = None
+    try:
+        await asyncio.shield(join_future)
+    except asyncio.CancelledError as exc:
+        cancelled = exc
+        await join_future
+    except BaseException as exc:  # noqa: BLE001 — still inspect/drain/release
+        _log.debug("Desktop cron thread join error: %s", exc)
+
     stopped = not thread.is_alive()
+    callbacks_drained = False
     if stopped:
+        from cron.scheduler_provider import drain_cron_scheduler_callbacks
+
+        drain_future = loop.run_in_executor(
+            None, drain_cron_scheduler_callbacks, provider, timeout
+        )
+        try:
+            callbacks_drained = bool(await asyncio.shield(drain_future))
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+            callbacks_drained = bool(await drain_future)
+        except BaseException as exc:  # noqa: BLE001
+            _log.debug("Desktop cron callback drain error: %s", exc)
+
+    fully_stopped = stopped and callbacks_drained
+    if fully_stopped:
         with _desktop_cron_state_lock:
             if (
                 generation is not None
@@ -261,13 +302,15 @@ async def _stop_desktop_cron_scheduler(
         from cron.scheduler_provider import release_cron_scheduler_ownership
 
         release_cron_scheduler_ownership(provider)
-    if not stopped:
+    if not fully_stopped:
         _log.warning(
-            "Desktop cron ticker did not exit within %.0fs of shutdown; "
-            "the old scheduler may remain active until process exit.",
+            "Desktop cron scheduler did not fully stop and drain within %.0fs; "
+            "ownership remains reserved until process exit.",
             timeout,
         )
-    return stopped
+    if cancelled is not None:
+        raise cancelled
+    return fully_stopped
 
 
 def _warm_gateway_module() -> None:
@@ -315,16 +358,20 @@ async def _lifespan(app: "FastAPI"):
     try:
         yield
     finally:
-        pty_reaper_task.cancel()
-        await PTY_REGISTRY.close_all()
-        if (
-            cron_provider is not None
-            and cron_stop is not None
-            and cron_thread is not None
-        ):
-            await _stop_desktop_cron_scheduler(
-                cron_provider, cron_stop, cron_thread
-            )
+        # Cron teardown is structurally independent from PTY/reaper cleanup: a
+        # PTY close SystemExit or cancellation must never strand the owner lease.
+        try:
+            pty_reaper_task.cancel()
+            await PTY_REGISTRY.close_all()
+        finally:
+            if (
+                cron_provider is not None
+                and cron_stop is not None
+                and cron_thread is not None
+            ):
+                await _stop_desktop_cron_scheduler(
+                    cron_provider, cron_stop, cron_thread
+                )
 
 
 def _get_event_state(app: "FastAPI"):
@@ -11001,7 +11048,9 @@ async def delete_cron_job(job_id: str, profile: Optional[str] = None):
     return await _run_cron_dashboard_io(_delete_cron_job_sync, job_id, profile)
 
 
-def _fire_cron_job_for_profile(profile: str, job_id: str) -> bool:
+def _fire_cron_job_for_profile(
+    profile: str, job_id: str, scheduler_reservation=None
+) -> bool:
     """Run ONE due cron job end-to-end for ``profile`` via the resolved
     scheduler provider's ``fire_due`` (store CAS claim + ``run_one_job``).
 
@@ -11012,17 +11061,25 @@ def _fire_cron_job_for_profile(profile: str, job_id: str) -> bool:
     """
     _profile_name, home = _cron_profile_home(profile)
     from cron import jobs as cron_jobs
-    from cron.scheduler_provider import resolve_cron_scheduler
+    from cron.scheduler_provider import reserve_active_cron_scheduler
     from hermes_constants import (
         reset_hermes_home_override,
         set_hermes_home_override,
     )
 
+    reservation = scheduler_reservation or reserve_active_cron_scheduler(home=home)
+    if reservation is None:
+        return False
     token = set_hermes_home_override(str(home))
     try:
-        with cron_jobs.use_cron_store(home):
-            provider = resolve_cron_scheduler()
-            return bool(provider.fire_due(job_id, adapters=None, loop=None))
+        with reservation, cron_jobs.use_cron_store(home):
+            return bool(
+                reservation.invoke(
+                    lambda provider: provider.fire_due(
+                        job_id, adapters=None, loop=None
+                    )
+                )
+            )
     finally:
         reset_hermes_home_override(token)
 
@@ -11078,11 +11135,29 @@ async def cron_fire_webhook(request: Request):
         # does not retry a fire that is intentionally absent.
         return JSONResponse({"status": "gone", "job_id": job_id}, status_code=200)
 
-    # Run in the background; the store CAS claim inside fire_due de-dupes a
-    # NAS/scheduler retry that arrives while this is in flight.
-    asyncio.create_task(
-        asyncio.to_thread(_fire_cron_job_for_profile, profile, job_id)
-    )
+    # Reserve the selected home's active owner generation before queueing. A
+    # stale/non-owner Desktop process fails closed instead of constructing a
+    # fresh unowned provider.
+    _profile_name, fire_home = _cron_profile_home(profile)
+    from cron.scheduler_provider import reserve_active_cron_scheduler
+
+    scheduler_reservation = reserve_active_cron_scheduler(home=fire_home)
+    if scheduler_reservation is None:
+        return JSONResponse(
+            {"error": "scheduler owner unavailable"}, status_code=503
+        )
+    try:
+        asyncio.create_task(
+            asyncio.to_thread(
+                _fire_cron_job_for_profile,
+                profile,
+                job_id,
+                scheduler_reservation,
+            )
+        )
+    except BaseException:
+        scheduler_reservation.close()
+        raise
     return JSONResponse({"status": "accepted", "job_id": job_id}, status_code=202)
 
 

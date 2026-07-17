@@ -19,11 +19,17 @@ selected via the `cron.provider` config key (empty = built-in).
 """
 from __future__ import annotations
 
-import io
 import logging
+import os
+import re
 import threading
 from abc import ABC, abstractmethod
-from typing import Any
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
+
+import yaml
 
 try:
     import fcntl
@@ -38,54 +44,104 @@ except ImportError:  # pragma: no cover - Windows
 logger = logging.getLogger("cron.scheduler_provider")
 
 _CRON_SCHEDULER_RUNTIME_OWNERS = frozenset({"gateway", "desktop"})
-_OWNER_LEASES: dict[int, Any] = {}
-_OWNER_LEASES_LOCK = threading.Lock()
+_ENV_TEMPLATE = re.compile(r"\${[^}]+}")
+_OWNER_LEASES_LOCK = threading.RLock()
+_OWNER_LEASES: dict[int, "_OwnedGeneration"] = {}
+_ACTIVE_GENERATIONS: dict[Path, "_OwnedGeneration"] = {}
+_NEXT_GENERATION = 0
 
 
-def _read_scheduler_owner_config_strict() -> dict[str, Any] | None:
-    """Read scheduler ownership without the normal tolerant config fallback."""
+def _freeze(value: Any) -> Any:
+    if isinstance(value, dict):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+@dataclass(frozen=True)
+class SchedulerOwnerConfig:
+    """One validated, expanded owner-policy generation."""
+
+    home: Path
+    cron: Mapping[str, Any]
+    owner: str
+    omitted: bool
+
+
+class _UniqueKeyLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+    pass
+
+
+def _construct_unique_mapping(loader, node, deep=False):
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError("duplicate configuration key")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+
+def _strict_mapping(path: Path) -> dict[str, Any]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    if not raw.strip() or raw.strip() in {"---", "..."}:
+        return {}
+    parsed = yaml.load(raw, Loader=_UniqueKeyLoader)
+    if not isinstance(parsed, dict):
+        raise ValueError("config root must be a mapping")
+    return parsed
+
+
+def _owner_artifact_from_mapping(config: Mapping[str, Any]) -> SchedulerOwnerConfig:
+    from hermes_constants import get_hermes_home
+    from hermes_cli.config import _expand_env_vars
+
+    if not isinstance(config, Mapping):
+        raise ValueError("config root must be a mapping")
+    expanded = _expand_env_vars(dict(config))
+    cron = expanded.get("cron", {})
+    if "cron" in expanded and not isinstance(cron, dict):
+        raise ValueError("cron section must be a mapping")
+    omitted = "scheduler_owner" not in cron
+    raw_owner = cron.get("scheduler_owner", "auto")
+    if not isinstance(raw_owner, str) or _ENV_TEMPLATE.search(raw_owner):
+        raise ValueError("invalid scheduler owner")
+    owner = raw_owner.strip().lower()
+    if owner not in _CRON_SCHEDULER_RUNTIME_OWNERS | {"auto"}:
+        raise ValueError("invalid scheduler owner")
+    return SchedulerOwnerConfig(
+        home=get_hermes_home().expanduser().resolve(),
+        cron=_freeze(dict(cron)),
+        owner=owner,
+        omitted=omitted,
+    )
+
+
+def _read_scheduler_owner_config_strict() -> SchedulerOwnerConfig | None:
+    """Build one immutable owner artifact with normal managed precedence."""
     from hermes_cli import managed_scope
-    from hermes_cli.config import get_config_path
-    from utils import fast_safe_load
-
-    def _read_mapping(path) -> dict[str, Any]:
-        try:
-            with open(path, encoding="utf-8") as handle:
-                raw = handle.read()
-        except FileNotFoundError:
-            return {}
-        meaningful = [
-            line.split("#", 1)[0].strip()
-            for line in raw.splitlines()
-            if line.split("#", 1)[0].strip() not in {"", "---", "..."}
-        ]
-        if not meaningful:
-            return {}
-        parsed = fast_safe_load(io.StringIO(raw))
-        if not isinstance(parsed, dict):
-            raise ValueError("config root must be a mapping")
-        return parsed
+    from hermes_cli.config import _deep_merge, _expand_env_vars, get_config_path
 
     try:
-        user_config = _read_mapping(get_config_path())
+        user = _expand_env_vars(_strict_mapping(Path(get_config_path())))
         managed_dir = managed_scope.get_managed_dir()
-        managed_config = (
-            _read_mapping(managed_dir / "config.yaml")
+        managed = (
+            _expand_env_vars(_strict_mapping(managed_dir / "config.yaml"))
             if managed_dir is not None
             else {}
         )
-        user_cron = user_config.get("cron", {})
-        managed_cron = managed_config.get("cron", {})
-        if "cron" in user_config and not isinstance(user_cron, dict):
-            raise ValueError("cron section must be a mapping")
-        if "cron" in managed_config and not isinstance(managed_cron, dict):
-            raise ValueError("managed cron section must be a mapping")
-        effective_cron = dict(user_cron)
-        effective_cron.update(managed_cron)
-        return {
-            "cron": effective_cron,
-            "_scheduler_owner_omitted": "scheduler_owner" not in effective_cron,
-        }
+        # Expand the layers independently, then apply managed leaves last.
+        effective = _deep_merge(dict(user), managed)
+        return _owner_artifact_from_mapping(effective)
     except Exception:
         logger.error(
             "Unable to read a valid cron.scheduler_owner; scheduler startup disabled. "
@@ -94,79 +150,190 @@ def _read_scheduler_owner_config_strict() -> dict[str, Any] | None:
         return None
 
 
-def resolve_cron_scheduler_owner(*, config: dict[str, Any] | None = None) -> str | None:
-    """Resolve the single automatic scheduler owner, failing closed on errors."""
+def _coerce_owner_artifact(
+    config: Mapping[str, Any] | SchedulerOwnerConfig | None,
+) -> SchedulerOwnerConfig | None:
+    if isinstance(config, SchedulerOwnerConfig):
+        return config
     if config is None:
-        config = _read_scheduler_owner_config_strict()
-        if config is None:
-            return None
-    if not isinstance(config, dict):
-        logger.error("Invalid configuration root; scheduler startup disabled.")
+        return _read_scheduler_owner_config_strict()
+    try:
+        return _owner_artifact_from_mapping(config)
+    except Exception:
+        logger.error(
+            "Invalid cron.scheduler_owner; scheduler startup disabled. "
+            "Use auto, gateway, or desktop in config.yaml."
+        )
         return None
-    cron_config = config.get("cron", {})
-    if "cron" in config and not isinstance(cron_config, dict):
-        logger.error("Invalid cron configuration shape; scheduler startup disabled.")
+
+
+def resolve_cron_scheduler_owner(
+    *, config: Mapping[str, Any] | SchedulerOwnerConfig | None = None
+) -> str | None:
+    """Resolve deterministic policy; omitted compatibility is gateway-preferred."""
+    artifact = _coerce_owner_artifact(config)
+    if artifact is None:
         return None
-    raw_owner = cron_config.get("scheduler_owner", "auto")
-    owner = raw_owner.strip().lower() if isinstance(raw_owner, str) else None
-    if owner == "auto":
-        return "gateway"
-    if owner in _CRON_SCHEDULER_RUNTIME_OWNERS:
-        return owner
-    logger.error(
-        "Invalid cron.scheduler_owner; scheduler startup disabled. "
-        "Use auto, gateway, or desktop in config.yaml."
-    )
-    return None
+    return "gateway" if artifact.owner == "auto" else artifact.owner
 
 
 def should_start_cron_scheduler(
-    runtime_owner: str, *, config: dict[str, Any] | None = None
+    runtime_owner: str,
+    *,
+    config: Mapping[str, Any] | SchedulerOwnerConfig | None = None,
 ) -> bool:
-    """Return whether this long-running runtime owns automatic dispatch."""
     if runtime_owner not in _CRON_SCHEDULER_RUNTIME_OWNERS:
         raise ValueError("Unknown cron scheduler runtime owner")
-    return resolve_cron_scheduler_owner(config=config) == runtime_owner
+    artifact = _coerce_owner_artifact(config)
+    if artifact is None:
+        return False
+    return artifact.omitted or resolve_cron_scheduler_owner(config=artifact) == runtime_owner
+
+
+@dataclass
+class _OwnedGeneration:
+    home: Path
+    number: int
+    provider: "CronScheduler"
+    lease: Any
+    accepting: bool = False
+    in_flight: int = 0
+    condition: threading.Condition = field(
+        default_factory=lambda: threading.Condition(_OWNER_LEASES_LOCK)
+    )
+
+
+class CronSchedulerReservation:
+    """An in-flight callback reservation fenced to one owned generation."""
+
+    def __init__(self, generation: _OwnedGeneration):
+        self._generation = generation
+        self._closed = False
+
+    @property
+    def generation(self) -> int:
+        return self._generation.number
+
+    def invoke(self, callback: Callable[["CronScheduler"], Any]) -> Any:
+        with _OWNER_LEASES_LOCK:
+            active = _ACTIVE_GENERATIONS.get(self._generation.home)
+            if active is not self._generation or not self._generation.accepting:
+                raise RuntimeError("stale cron scheduler generation")
+        return callback(self._generation.provider)
+
+    def close(self) -> None:
+        with _OWNER_LEASES_LOCK:
+            if self._closed:
+                return
+            self._closed = True
+            self._generation.in_flight -= 1
+            self._generation.condition.notify_all()
+
+    def __enter__(self) -> "CronSchedulerReservation":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+
+def reserve_active_cron_scheduler(
+    *, home: str | os.PathLike[str] | Path | None = None
+) -> CronSchedulerReservation | None:
+    from hermes_constants import get_hermes_home
+
+    key = Path(home if home is not None else get_hermes_home()).expanduser().resolve()
+    with _OWNER_LEASES_LOCK:
+        generation = _ACTIVE_GENERATIONS.get(key)
+        if generation is None or not generation.accepting:
+            return None
+        generation.in_flight += 1
+        return CronSchedulerReservation(generation)
+
+
+def dispatch_active_cron_scheduler(
+    callback: Callable[["CronScheduler"], Any],
+    *,
+    home: str | os.PathLike[str] | Path | None = None,
+) -> tuple[bool, Any]:
+    reservation = reserve_active_cron_scheduler(home=home)
+    if reservation is None:
+        return False, None
+    with reservation:
+        return True, reservation.invoke(callback)
 
 
 def resolve_owned_cron_scheduler(
-    runtime_owner: str, *, config: dict[str, Any] | None = None
+    runtime_owner: str,
+    *,
+    config: Mapping[str, Any] | SchedulerOwnerConfig | None = None,
 ) -> "CronScheduler | None":
-    """Resolve the provider only after the shared ownership gate succeeds."""
-    effective_config = config
-    if effective_config is None:
-        effective_config = _read_scheduler_owner_config_strict()
-        if effective_config is None:
-            return None
-
-    omitted = effective_config.get("_scheduler_owner_omitted") is True
-    lease = None
-    if omitted:
-        # Legacy Desktop installations omit this newer key. Both real runtimes
-        # may contend, but a narrow exact-home lease permits exactly one owner.
-        lease = _acquire_scheduler_owner_lease()
-        if lease is None:
-            return None
-    elif not should_start_cron_scheduler(runtime_owner, config=effective_config):
+    """Acquire the exact-home OS lease before provider resolution in every mode."""
+    global _NEXT_GENERATION
+    if runtime_owner not in _CRON_SCHEDULER_RUNTIME_OWNERS:
+        raise ValueError("Unknown cron scheduler runtime owner")
+    artifact = _coerce_owner_artifact(config)
+    if artifact is None or not should_start_cron_scheduler(runtime_owner, config=artifact):
         return None
-
+    lease = _acquire_scheduler_owner_lease(artifact.home)
+    if lease is None:
+        return None
     try:
         provider = resolve_cron_scheduler()
-    except BaseException:
-        if lease is not None:
-            _release_owner_lease_handle(lease)
-        raise
-    if lease is not None:
         with _OWNER_LEASES_LOCK:
-            _OWNER_LEASES[id(provider)] = lease
-    return provider
+            _NEXT_GENERATION += 1
+            _OWNER_LEASES[id(provider)] = _OwnedGeneration(
+                home=artifact.home,
+                number=_NEXT_GENERATION,
+                provider=provider,
+                lease=lease,
+            )
+        return provider
+    except BaseException:
+        _release_owner_lease_handle(lease)
+        raise
 
 
-def _acquire_scheduler_owner_lease():
-    """Try to reserve omitted-owner dispatch for this exact HERMES_HOME."""
+def publish_cron_scheduler_generation(provider: "CronScheduler") -> bool:
+    """Publish only the generation that still owns its pinned home's lease."""
+    with _OWNER_LEASES_LOCK:
+        generation = _OWNER_LEASES.get(id(provider))
+        if generation is None or generation.provider is not provider:
+            return False
+        if generation.home in _ACTIVE_GENERATIONS:
+            return False
+        generation.accepting = True
+        _ACTIVE_GENERATIONS[generation.home] = generation
+        return True
+
+
+def stop_accepting_cron_scheduler_callbacks(provider: "CronScheduler") -> bool:
+    with _OWNER_LEASES_LOCK:
+        generation = _OWNER_LEASES.get(id(provider))
+        if generation is None:
+            return False
+        generation.accepting = False
+        return True
+
+
+def drain_cron_scheduler_callbacks(provider: "CronScheduler", timeout: float) -> bool:
+    with _OWNER_LEASES_LOCK:
+        generation = _OWNER_LEASES.get(id(provider))
+        if generation is None:
+            return True
+        deadline = __import__("time").monotonic() + max(0.0, timeout)
+        while generation.in_flight:
+            remaining = deadline - __import__("time").monotonic()
+            if remaining <= 0:
+                return False
+            generation.condition.wait(remaining)
+        return True
+
+
+def _acquire_scheduler_owner_lease(home: Path | None = None):
     from hermes_constants import get_hermes_home
 
-    lock_dir = get_hermes_home().expanduser().resolve() / "cron"
+    pinned_home = (home or get_hermes_home()).expanduser().resolve()
+    lock_dir = pinned_home / "cron"
     lock_dir.mkdir(parents=True, exist_ok=True)
     handle = open(lock_dir / ".scheduler-owner.lock", "a+", encoding="utf-8")
     try:
@@ -199,12 +366,21 @@ def _release_owner_lease_handle(handle) -> None:
         handle.close()
 
 
-def release_cron_scheduler_ownership(provider: "CronScheduler") -> None:
-    """Release a provider's omitted-owner lease after its ticker is dead."""
+def release_cron_scheduler_ownership(provider: "CronScheduler") -> bool:
+    """Unpublish and release only after this generation has fully drained."""
     with _OWNER_LEASES_LOCK:
-        lease = _OWNER_LEASES.pop(id(provider), None)
-    if lease is not None:
-        _release_owner_lease_handle(lease)
+        generation = _OWNER_LEASES.get(id(provider))
+        if generation is None:
+            return True
+        generation.accepting = False
+        if generation.in_flight:
+            return False
+        if _ACTIVE_GENERATIONS.get(generation.home) is generation:
+            del _ACTIVE_GENERATIONS[generation.home]
+        _OWNER_LEASES.pop(id(provider), None)
+        lease = generation.lease
+    _release_owner_lease_handle(lease)
+    return True
 
 
 class CronScheduler(ABC):
