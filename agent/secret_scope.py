@@ -510,7 +510,7 @@ def exact_profile_environment(
                     os.environ.clear()
                     os.environ.update(state["outer_env"])
                     _PROFILE_ENV_STATE = None
-                    _PROFILE_ENV_CHANGED.notify_all()
+            _PROFILE_ENV_CHANGED.notify_all()
         raise RuntimeError("exact profile secret scope setup failed") from None
     try:
         yield scope
@@ -541,7 +541,7 @@ def exact_profile_environment(
                     os.environ.clear()
                     os.environ.update(state["outer_env"])
                     _PROFILE_ENV_STATE = None
-                    _PROFILE_ENV_CHANGED.notify_all()
+            _PROFILE_ENV_CHANGED.notify_all()
         if cleanup_failed:
             raise RuntimeError("exact profile environment cleanup failed") from None
 
