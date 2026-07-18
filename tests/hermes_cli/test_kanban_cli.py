@@ -167,6 +167,50 @@ def test_run_slash_json_output(kanban_home):
     assert payload["status"] == "ready"
 
 
+def test_task_json_surfaces_include_canonical_execution_fields(kanban_home):
+    created = json.loads(
+        kc.run_slash(
+            "create 'canonical json task' --max-runtime 90s "
+            "--idempotency-key canonical-key --goal --initial-status blocked --json"
+        )
+    )
+    task_id = created["id"]
+
+    expected = {
+        "max_runtime_seconds": 90,
+        "idempotency_key": "canonical-key",
+        "goal_mode": True,
+    }
+
+    def assert_execution_fields(payload):
+        assert {key: payload[key] for key in expected} == expected
+        assert type(payload["max_runtime_seconds"]) is int
+        assert type(payload["idempotency_key"]) is str
+        assert type(payload["goal_mode"]) is bool
+
+    assert_execution_fields(created)
+
+    listed = json.loads(kc.run_slash("list --json"))
+    listed_task = next(task for task in listed if task["id"] == task_id)
+    assert_execution_fields(listed_task)
+
+    shown = json.loads(kc.run_slash(f"show {task_id} --json"))["task"]
+    assert_execution_fields(shown)
+
+    duplicate = json.loads(
+        kc.run_slash(
+            "create 'ignored duplicate' --max-runtime 1s "
+            "--idempotency-key canonical-key --initial-status blocked --json"
+        )
+    )
+    assert duplicate["id"] == task_id
+    assert_execution_fields(duplicate)
+
+    human = kc.run_slash(f"show {task_id}")
+    assert human.startswith(f"Task {task_id}: canonical json task\n")
+    assert "\n  status:    " in human
+
+
 def test_run_slash_dispatch_dry_run_counts(kanban_home):
     kc.run_slash("create 'a' --assignee alice")
     kc.run_slash("create 'b' --assignee bob")
