@@ -193,13 +193,10 @@ def invalidate_caches(home_path: Path, *, strict: bool = False) -> None:
     for source in _SOURCES.values():
         try:
             source.invalidate_cache(home_path)
-        except Exception:  # noqa: BLE001 — refresh must continue source-by-source
-            logger.warning(
-                "Failed to invalidate cache for secret source '%s'", source.name,
-                exc_info=True,
-            )
+        except BaseException:
+            logger.warning("Secret-source cache invalidation failed")
             if strict:
-                raise
+                raise RuntimeError("secret-source cache invalidation failed") from None
 
 
 # ---------------------------------------------------------------------------
@@ -218,7 +215,12 @@ def _fetch_with_timeout(
     exit — acceptable for a startup-only path, and strictly better than
     an unbounded hang on every ``hermes`` invocation.
     """
-    timeout = source.fetch_timeout_seconds(cfg)
+    try:
+        timeout = source.fetch_timeout_seconds(cfg)
+    except BaseException:
+        return FetchResult(
+            error="secret fetch setup failed", error_kind=ErrorKind.INTERNAL
+        )
     executor = concurrent.futures.ThreadPoolExecutor(
         max_workers=1, thread_name_prefix=f"secret-src-{source.name}"
     )
@@ -239,9 +241,9 @@ def _fetch_with_timeout(
             )
             res.error_kind = ErrorKind.TIMEOUT
             return res
-        except Exception as exc:  # noqa: BLE001 — contract violation, contain it
+        except BaseException:
             res = FetchResult()
-            res.error = f"fetch raised {type(exc).__name__}: {exc}"
+            res.error = "secret fetch failed"
             res.error_kind = ErrorKind.INTERNAL
             return res
     finally:
@@ -249,9 +251,7 @@ def _fetch_with_timeout(
 
     if not isinstance(result, FetchResult):
         res = FetchResult()
-        res.error = (
-            f"fetch returned {type(result).__name__} instead of FetchResult"
-        )
+        res.error = "secret fetch returned an invalid result"
         res.error_kind = ErrorKind.INTERNAL
         return res
     return result
@@ -292,9 +292,8 @@ def _ordered_enabled_sources(secrets_cfg: dict) -> List[SecretSource]:
         try:
             if source.is_enabled(cfg):
                 enabled.append(source)
-        except Exception:  # noqa: BLE001
-            logger.warning("Secret source '%s' is_enabled() raised; skipping",
-                           name, exc_info=True)
+        except BaseException:
+            logger.warning("Secret-source enablement check failed; skipping source")
     return enabled
 
 
@@ -342,7 +341,7 @@ def apply_all(secrets_cfg: dict, home_path: Path,
         try:
             for var in source.protected_env_vars(cfg):
                 protected.setdefault(var, source.name)
-        except Exception:  # noqa: BLE001
+        except BaseException:
             pass
 
     # Apply phase — sequential, first-wins, fully attributed.
@@ -357,7 +356,7 @@ def apply_all(secrets_cfg: dict, home_path: Path,
 
         try:
             override = source.override_existing(cfg)
-        except Exception:  # noqa: BLE001
+        except BaseException:
             override = False
 
         for var, value in result.secrets.items():

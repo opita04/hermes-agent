@@ -19,9 +19,11 @@ selected via the `cron.provider` config key (empty = built-in).
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
+import sys
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -203,29 +205,76 @@ class _OwnedGeneration:
     )
 
 
+@dataclass
+class _SchedulerLeaseHandle:
+    authority: Any
+    metadata: Any
+
+
+def _stable_lease_directory(home: Path) -> Path:
+    logical_home = str(home.expanduser().absolute())
+    digest = hashlib.sha256(logical_home.encode("utf-8")).hexdigest()
+    if sys.platform == "win32":
+        cache_root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+    else:
+        import pwd
+
+        cache_root = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache"
+    return cache_root / "hermes-agent" / "scheduler-leases" / digest
+
+
 class CronSchedulerReservation:
     """An in-flight callback reservation fenced to one owned generation."""
 
     def __init__(self, generation: _OwnedGeneration):
         self._generation = generation
         self._closed = False
+        self._invoked = False
+        self._invoking = False
+        self._lifecycle = threading.Condition(threading.RLock())
 
     @property
     def generation(self) -> int:
         return self._generation.number
 
     def invoke(self, callback: Callable[["CronScheduler"], Any]) -> Any:
-        with _OWNER_LEASES_LOCK:
-            active = _ACTIVE_GENERATIONS.get(self._generation.home)
-            if active is not self._generation or not self._generation.accepting:
-                raise RuntimeError("stale cron scheduler generation")
-        return callback(self._generation.provider)
+        from hermes_constants import (
+            reset_hermes_home_override,
+            set_hermes_home_override,
+        )
+
+        with self._lifecycle:
+            if self._closed:
+                raise RuntimeError("cron scheduler reservation is closed")
+            if self._invoked:
+                raise RuntimeError("cron scheduler reservation was already invoked")
+            self._invoked = True
+            self._invoking = True
+
+        token = set_hermes_home_override(self._generation.home)
+        cleanup_failed = False
+        try:
+            return callback(self._generation.provider)
+        finally:
+            try:
+                reset_hermes_home_override(token)
+            except BaseException:
+                cleanup_failed = True
+            finally:
+                with self._lifecycle:
+                    self._invoking = False
+                    self._lifecycle.notify_all()
+            if cleanup_failed:
+                raise RuntimeError("cron scheduler callback context cleanup failed") from None
 
     def close(self) -> None:
-        with _OWNER_LEASES_LOCK:
+        with self._lifecycle:
+            while self._invoking:
+                self._lifecycle.wait()
             if self._closed:
                 return
             self._closed = True
+        with _OWNER_LEASES_LOCK:
             self._generation.in_flight -= 1
             self._generation.condition.notify_all()
 
@@ -315,8 +364,17 @@ def resolve_owned_cron_scheduler(
     lease = _acquire_scheduler_owner_lease(artifact.home)
     if lease is None:
         return None
+    token = None
     try:
+        from hermes_constants import (
+            reset_hermes_home_override,
+            set_hermes_home_override,
+        )
+
+        token = set_hermes_home_override(artifact.home)
         provider = resolve_cron_scheduler()
+        reset_hermes_home_override(token)
+        token = None
         with _OWNER_LEASES_LOCK:
             _NEXT_GENERATION += 1
             _OWNER_LEASES[id(provider)] = _OwnedGeneration(
@@ -327,8 +385,40 @@ def resolve_owned_cron_scheduler(
             )
         return provider
     except BaseException:
+        if token is not None:
+            try:
+                reset_hermes_home_override(token)
+            except BaseException:
+                pass
         _release_owner_lease_handle(lease)
-        raise
+        raise RuntimeError("cron scheduler provider resolution failed") from None
+
+
+def start_owned_cron_scheduler(
+    provider: "CronScheduler", stop_event: threading.Event, **kwargs: Any
+) -> None:
+    """Run a provider under the canonical home captured by its live lease."""
+    from hermes_constants import (
+        reset_hermes_home_override,
+        set_hermes_home_override,
+    )
+
+    with _OWNER_LEASES_LOCK:
+        generation = _OWNER_LEASES.get(id(provider))
+        if generation is None or generation.provider is not provider:
+            logger.error("Cron scheduler provider start rejected: ownership missing")
+            return
+        home = generation.home
+    token = set_hermes_home_override(home)
+    try:
+        provider.start(stop_event, **kwargs)
+    except BaseException:
+        logger.error("Cron scheduler provider failed")
+    finally:
+        try:
+            reset_hermes_home_override(token)
+        except BaseException:
+            logger.error("Cron scheduler provider context cleanup failed")
 
 
 def publish_cron_scheduler_generation(provider: "CronScheduler") -> bool:
@@ -371,37 +461,70 @@ def _acquire_scheduler_owner_lease(home: Path | None = None):
     from hermes_constants import get_hermes_home
 
     pinned_home = (home or get_hermes_home()).expanduser().resolve()
+    authority_dir = _stable_lease_directory(pinned_home)
     lock_dir = pinned_home / "cron"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    handle = open(lock_dir / ".scheduler-owner.lock", "a+", encoding="utf-8")
+    authority = None
+    metadata = None
     try:
         if fcntl is not None:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            authority_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+            authority = os.open(authority_dir, flags)
+            fcntl.flock(authority, fcntl.LOCK_EX | fcntl.LOCK_NB)
         elif msvcrt is not None:  # pragma: no cover - Windows
-            handle.seek(0)
-            if handle.read(1) == "":
-                handle.write("0")
-                handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+            authority_dir.mkdir(parents=True, exist_ok=True)
+            authority = open(authority_dir / "owner.lock", "a+b")
+            authority.seek(0)
+            if authority.read(1) == b"":
+                authority.write(b"0")
+                authority.flush()
+            authority.seek(0)
+            msvcrt.locking(authority.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
         else:  # pragma: no cover
-            handle.close()
             return None
-        return handle
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        metadata_flags = os.O_RDWR | os.O_CREAT
+        metadata_flags |= getattr(os, "O_NOFOLLOW", 0)
+        metadata_fd = os.open(lock_dir / ".scheduler-owner.lock", metadata_flags, 0o600)
+        try:
+            metadata = os.fdopen(metadata_fd, "a+", encoding="utf-8")
+        except BaseException:
+            os.close(metadata_fd)
+            raise
+        return _SchedulerLeaseHandle(authority=authority, metadata=metadata)
     except OSError:
-        handle.close()
+        if metadata is not None:
+            metadata.close()
+        if authority is not None:
+            try:
+                authority.close() if hasattr(authority, "close") else os.close(authority)
+            except OSError:
+                pass
         return None
+    except BaseException:
+        if metadata is not None:
+            metadata.close()
+        if authority is not None:
+            authority.close() if hasattr(authority, "close") else os.close(authority)
+        raise
 
 
 def _release_owner_lease_handle(handle) -> None:
     try:
         if fcntl is not None:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            fcntl.flock(handle.authority, fcntl.LOCK_UN)
         elif msvcrt is not None:  # pragma: no cover - Windows
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+            handle.authority.seek(0)
+            msvcrt.locking(handle.authority.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
     finally:
-        handle.close()
+        try:
+            handle.metadata.close()
+        finally:
+            if hasattr(handle.authority, "close"):
+                handle.authority.close()
+            else:
+                os.close(handle.authority)
 
 
 def release_cron_scheduler_ownership(provider: "CronScheduler") -> bool:
@@ -545,10 +668,8 @@ def resolve_cron_scheduler() -> "CronScheduler":
             return InProcessCronScheduler()
         logger.info("Using cron scheduler provider: %s", provider.name)
         return provider
-    except Exception as e:
-        logger.warning(
-            "Failed to load cron.provider '%s' (%s); using built-in ticker", name, e
-        )
+    except BaseException:
+        logger.warning("Failed to load cron provider; using built-in ticker")
         return InProcessCronScheduler()
 
 

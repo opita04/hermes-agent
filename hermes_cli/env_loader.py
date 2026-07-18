@@ -443,9 +443,9 @@ def _apply_external_secret_sources(home_path: Path, *, strict: bool = False) -> 
             if strict and _STRICT_SECRETS_CONFIG.get() is not None
             else _load_secrets_config(home_path, strict=strict)
         )
-    except Exception as exc:  # noqa: BLE001 — startup remains fail-open
+    except BaseException:
         if strict:
-            raise RuntimeError("external secret configuration refresh failed") from exc
+            raise RuntimeError("external secret configuration refresh failed") from None
         _APPLIED_HOMES.add(home_key)
         return
     if not cfg:
@@ -462,9 +462,9 @@ def _apply_external_secret_sources(home_path: Path, *, strict: bool = False) -> 
 
     try:
         report = apply_all(cfg, home_path, strict=strict)
-    except Exception as exc:  # noqa: BLE001 — startup remains fail-open
+    except BaseException:
         if strict:
-            raise RuntimeError("external secret refresh failed") from exc
+            raise RuntimeError("external secret refresh failed") from None
         _APPLIED_HOMES.add(home_key)
         return
 
@@ -495,9 +495,9 @@ def _apply_external_secret_sources(home_path: Path, *, strict: bool = False) -> 
                 file=sys.stderr,
             )
         if src.result.error:
-            print(f"  {src.label}: {src.result.error}", file=sys.stderr)
-        for warn in src.result.warnings:
-            print(f"  {src.label}: {warn}", file=sys.stderr)
+            print(f"  {src.name}: secret fetch failed", file=sys.stderr)
+        if src.result.warnings:
+            print(f"  {src.name}: secret fetch completed with warnings", file=sys.stderr)
     for conflict in report.conflicts:
         print(f"  Secret sources: {conflict}", file=sys.stderr)
 
