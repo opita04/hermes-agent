@@ -396,9 +396,9 @@ def exact_profile_environment(
             }
             if state is None:
                 outer_env = dict(os.environ)
-                home_token = set_hermes_home_override(canonical_home)
-                env_home_token = _PROFILE_ENV_HOME.set(canonical_home)
                 try:
+                    home_token = set_hermes_home_override(canonical_home)
+                    env_home_token = _PROFILE_ENV_HOME.set(canonical_home)
                     exact_env = dict(requested_inputs)
                     exact_env["HERMES_HOME"] = canonical_home
                     if canonical_path.parent.name == "profiles":
