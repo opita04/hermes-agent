@@ -424,6 +424,49 @@ def test_shared_profile_context_setup_failure_rolls_back_reference(
     assert os.environ["FIXTURE_BASELINE"] == "outer"
 
 
+@pytest.mark.parametrize("fail_second_context", [False, True])
+def test_initial_profile_context_setup_failure_is_generic_and_rolls_back(
+    profile_homes: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    fail_second_context: bool,
+) -> None:
+    import agent.secret_scope as secret_scope
+    import hermes_constants
+
+    home, _ = profile_homes
+    marker = "synthetic-sensitive-initial-profile-marker"
+    outer_home = hermes_constants.get_hermes_home()
+
+    if fail_second_context:
+        real_context = secret_scope._PROFILE_ENV_HOME
+
+        class FailingContext:
+            get = real_context.get
+            reset = real_context.reset
+
+            @staticmethod
+            def set(_value):
+                raise RuntimeError(marker)
+
+        monkeypatch.setattr(secret_scope, "_PROFILE_ENV_HOME", FailingContext())
+    else:
+        monkeypatch.setattr(
+            hermes_constants,
+            "set_hermes_home_override",
+            lambda _home: (_ for _ in ()).throw(RuntimeError(marker)),
+        )
+
+    with pytest.raises(RuntimeError) as raised:
+        with secret_scope.exact_profile_environment(
+            home, refresh=lambda _home: None, strict=True
+        ):
+            pytest.fail("failed initial context setup must not enter")
+    assert str(raised.value) == "exact profile environment setup failed"
+    assert marker not in str(raised.value)
+    assert hermes_constants.get_hermes_home() == outer_home
+    assert secret_scope._PROFILE_ENV_STATE is None
+
+
 @pytest.mark.parametrize(
     ("second_strict", "second_model"),
     [(False, "same-model"), (True, "different-model")],

@@ -22292,7 +22292,7 @@ def _start_gateway_cron_scheduler_if_owned(runner, stop_event, loop):
         thread.start()
         from cron.scheduler_provider import publish_cron_scheduler_generation
 
-        if not publish_cron_scheduler_generation(provider):
+        if not publish_cron_scheduler_generation(provider, require_ready=True):
             raise RuntimeError("Cron scheduler generation publication failed")
     except BaseException:
         stop_event.set()
