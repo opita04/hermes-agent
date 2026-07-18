@@ -481,10 +481,20 @@ def exact_profile_environment(
                 and state["strict"] == bool(strict)
                 and state["contract"] == requested_contract
             ):
-                state["refs"] += 1
                 scope = state["scope"]
-                home_token = set_hermes_home_override(canonical_home)
-                env_home_token = _PROFILE_ENV_HOME.set(canonical_home)
+                try:
+                    home_token = set_hermes_home_override(canonical_home)
+                    env_home_token = _PROFILE_ENV_HOME.set(canonical_home)
+                except BaseException:
+                    if home_token is not None:
+                        try:
+                            reset_hermes_home_override(home_token)
+                        except BaseException:
+                            pass
+                    raise RuntimeError(
+                        "exact profile environment context setup failed"
+                    ) from None
+                state["refs"] += 1
                 break
 
             _PROFILE_ENV_CHANGED.wait()

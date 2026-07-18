@@ -234,11 +234,7 @@ def _fetch_with_timeout(
         except concurrent.futures.TimeoutError:
             future.cancel()
             res = FetchResult()
-            res.error = (
-                f"fetch exceeded {timeout:.0f}s budget — startup continued "
-                "without this source (raise secrets."
-                f"{source.name}.timeout_seconds if the backend is just slow)"
-            )
+            res.error = "secret fetch timed out"
             res.error_kind = ErrorKind.TIMEOUT
             return res
         except BaseException:
@@ -257,7 +253,9 @@ def _fetch_with_timeout(
     return result
 
 
-def _ordered_enabled_sources(secrets_cfg: dict) -> List[SecretSource]:
+def _ordered_enabled_sources(
+    secrets_cfg: dict, *, strict: bool = False
+) -> List[SecretSource]:
     """Resolve which sources run, in which order.
 
     Order: the optional ``secrets.sources`` list wins; sources not named
@@ -293,6 +291,8 @@ def _ordered_enabled_sources(secrets_cfg: dict) -> List[SecretSource]:
             if source.is_enabled(cfg):
                 enabled.append(source)
         except BaseException:
+            if strict:
+                raise RuntimeError("secret-source enablement check failed") from None
             logger.warning("Secret-source enablement check failed; skipping source")
     return enabled
 
@@ -321,7 +321,7 @@ def apply_all(secrets_cfg: dict, home_path: Path,
     report = ApplyReport()
 
     secrets_cfg = secrets_cfg if isinstance(secrets_cfg, dict) else {}
-    enabled = _ordered_enabled_sources(secrets_cfg)
+    enabled = _ordered_enabled_sources(secrets_cfg, strict=strict)
     if not enabled:
         return report
 
@@ -342,6 +342,8 @@ def apply_all(secrets_cfg: dict, home_path: Path,
             for var in source.protected_env_vars(cfg):
                 protected.setdefault(var, source.name)
         except BaseException:
+            if strict:
+                raise RuntimeError("secret-source protection policy failed") from None
             pass
 
     # Apply phase — sequential, first-wins, fully attributed.
@@ -357,6 +359,8 @@ def apply_all(secrets_cfg: dict, home_path: Path,
         try:
             override = source.override_existing(cfg)
         except BaseException:
+            if strict:
+                raise RuntimeError("secret-source override policy failed") from None
             override = False
 
         for var, value in result.secrets.items():

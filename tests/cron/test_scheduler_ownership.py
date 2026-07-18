@@ -928,6 +928,80 @@ def test_reservation_close_waits_for_active_invocation(tmp_path, monkeypatch):
     assert sp.release_cron_scheduler_ownership(provider)
 
 
+def test_reservation_context_setup_failure_does_not_wedge_drain(
+    tmp_path, monkeypatch
+):
+    from cron import scheduler_provider as sp
+    import hermes_constants
+
+    provider = object()
+    marker = "synthetic-sensitive-setup-marker"
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: provider)
+    assert sp.resolve_owned_cron_scheduler("gateway", config={}) is provider
+    assert sp.publish_cron_scheduler_generation(provider)
+    reservation = sp.reserve_active_cron_scheduler()
+    assert reservation is not None
+    monkeypatch.setattr(
+        hermes_constants,
+        "set_hermes_home_override",
+        lambda _home: (_ for _ in ()).throw(SystemExit(marker)),
+    )
+    with pytest.raises(RuntimeError) as raised:
+        reservation.invoke(lambda _provider: None)
+    assert marker not in str(raised.value)
+    reservation.close()
+    assert sp.stop_accepting_cron_scheduler_callbacks(provider)
+    assert sp.drain_cron_scheduler_callbacks(provider, 0.1)
+    assert sp.release_cron_scheduler_ownership(provider)
+
+
+def test_reservation_self_close_is_rejected_without_deadlock(tmp_path, monkeypatch):
+    from cron import scheduler_provider as sp
+
+    provider = object()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: provider)
+    assert sp.resolve_owned_cron_scheduler("gateway", config={}) is provider
+    assert sp.publish_cron_scheduler_generation(provider)
+    reservation = sp.reserve_active_cron_scheduler()
+    assert reservation is not None
+    with pytest.raises(RuntimeError, match="cannot close during invocation"):
+        reservation.invoke(lambda _provider: reservation.close())
+    reservation.close()
+    assert sp.stop_accepting_cron_scheduler_callbacks(provider)
+    assert sp.release_cron_scheduler_ownership(provider)
+
+
+def test_failed_provider_start_cannot_be_published(tmp_path, monkeypatch, caplog):
+    from cron import scheduler_provider as sp
+
+    marker = "synthetic-sensitive-provider-marker"
+
+    class FailingProvider:
+        name = "failing"
+
+        def start(self, _stop_event, **_kwargs):
+            raise SystemExit(marker)
+
+    provider = FailingProvider()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: provider)
+    assert sp.resolve_owned_cron_scheduler("gateway", config={}) is provider
+    worker = threading.Thread(
+        target=sp.start_owned_cron_scheduler,
+        args=(provider, threading.Event()),
+    )
+    with caplog.at_level("ERROR"):
+        worker.start()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert marker not in caplog.text
+    assert not sp.publish_cron_scheduler_generation(provider)
+    assert sp.reserve_active_cron_scheduler() is None
+    assert sp.release_cron_scheduler_ownership(provider)
+
+
 def test_reservation_handoff_closes_after_worker_baseexception(tmp_path, monkeypatch):
     from cron import scheduler_provider as sp
 
