@@ -55,6 +55,15 @@ class _RecordingThread:
 
     def start(self):
         self.started = True
+        provider = None
+        if self.target.__name__ == "start_owned_cron_scheduler" and self.args:
+            provider = self.args[0]
+        elif self.target.__name__ == "_start_desktop_cron_ticker":
+            provider = self.kwargs.get("provider")
+        if provider is not None:
+            from cron.scheduler_provider import _mark_cron_scheduler_startup_ready
+
+            _mark_cron_scheduler_startup_ready(provider)
 
     def join(self, timeout=None):
         self.join_timeout = timeout
@@ -327,6 +336,9 @@ def test_two_desktop_callers_atomically_admit_one_provider_and_thread(monkeypatc
 
         def start(self):
             started.append(self)
+            provider = self.kwargs.get("kwargs", {}).get("provider")
+            if provider is not None:
+                scheduler_provider._mark_cron_scheduler_startup_ready(provider)
 
         def is_alive(self):
             return True
@@ -341,7 +353,9 @@ def test_two_desktop_callers_atomically_admit_one_provider_and_thread(monkeypatc
     monkeypatch.setenv("HERMES_DESKTOP", "1")
     monkeypatch.setattr(scheduler_provider, "resolve_owned_cron_scheduler", resolve)
     monkeypatch.setattr(
-        scheduler_provider, "publish_cron_scheduler_generation", lambda provider: True
+        scheduler_provider,
+        "publish_cron_scheduler_generation",
+        lambda provider, **_kwargs: True,
     )
     monkeypatch.setattr(web_server.threading, "Thread", LiveThread)
 
@@ -523,7 +537,9 @@ def test_desktop_admission_recovers_timed_out_owner_after_thread_dies(monkeypatc
         lambda owner: replacement,
     )
     monkeypatch.setattr(
-        scheduler_provider, "publish_cron_scheduler_generation", lambda provider: True
+        scheduler_provider,
+        "publish_cron_scheduler_generation",
+        lambda provider, **_kwargs: True,
     )
     monkeypatch.setattr(web_server.threading, "Thread", _RecordingThread)
     _RecordingThread.instances.clear()
@@ -671,8 +687,15 @@ from pathlib import Path
 
 class HoldingThread:
     def __init__(self, **kwargs): self.kwargs = kwargs
-    def start(self): pass
+    def start(self):
+        provider = self.kwargs.get("kwargs", {}).get("provider")
+        if provider is None and self.kwargs.get("args"):
+            provider = self.kwargs["args"][0]
+        if provider is not None:
+            from cron.scheduler_provider import _mark_cron_scheduler_startup_ready
+            _mark_cron_scheduler_startup_ready(provider)
     def is_alive(self): return True
+    def join(self, timeout=None): pass
 
 while not Path(sys.argv[2]).exists():
     time.sleep(0.005)
@@ -996,6 +1019,49 @@ def test_failed_provider_start_cannot_be_published(tmp_path, monkeypatch, caplog
     assert not worker.is_alive()
     assert marker not in caplog.text
     assert not sp.publish_cron_scheduler_generation(provider)
+    assert sp.reserve_active_cron_scheduler() is None
+    assert sp.release_cron_scheduler_ownership(provider)
+
+
+def test_production_publication_waits_for_startup_outcome(tmp_path, monkeypatch):
+    from cron import scheduler_provider as sp
+
+    entered = threading.Event()
+    fail_now = threading.Event()
+
+    class FailingProvider:
+        name = "failing"
+
+        def start(self, _stop_event, **_kwargs):
+            entered.set()
+            assert fail_now.wait(5)
+            raise RuntimeError("synthetic-sensitive-startup-marker")
+
+    provider = FailingProvider()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: provider)
+    assert sp.resolve_owned_cron_scheduler("gateway", config={}) is provider
+    worker = threading.Thread(
+        target=sp.start_owned_cron_scheduler,
+        args=(provider, threading.Event()),
+    )
+    worker.start()
+    assert entered.wait(5)
+    publication: list[bool] = []
+    publisher = threading.Thread(
+        target=lambda: publication.append(
+            sp.publish_cron_scheduler_generation(
+                provider, require_ready=True, startup_timeout=5
+            )
+        )
+    )
+    publisher.start()
+    assert publisher.is_alive()
+    assert sp.reserve_active_cron_scheduler() is None
+    fail_now.set()
+    worker.join(5)
+    publisher.join(5)
+    assert publication == [False]
     assert sp.reserve_active_cron_scheduler() is None
     assert sp.release_cron_scheduler_ownership(provider)
 

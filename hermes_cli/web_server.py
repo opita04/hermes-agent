@@ -224,7 +224,7 @@ def _start_desktop_cron_scheduler_if_owned() -> tuple[
             thread.start()
             from cron.scheduler_provider import publish_cron_scheduler_generation
 
-            if not publish_cron_scheduler_generation(provider):
+            if not publish_cron_scheduler_generation(provider, require_ready=True):
                 raise RuntimeError("Desktop cron generation publication failed")
         except BaseException:
             stop_event.set()

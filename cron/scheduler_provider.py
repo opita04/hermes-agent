@@ -20,11 +20,13 @@ selected via the `cron.provider` config key (empty = built-in).
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
 import os
 import re
 import socket
 import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -190,6 +192,7 @@ class _OwnedGeneration:
     lease: Any
     accepting: bool = False
     in_flight: int = 0
+    start_ready: threading.Event = field(default_factory=threading.Event)
     start_failed: threading.Event = field(default_factory=threading.Event)
     condition: threading.Condition = field(
         default_factory=lambda: threading.Condition(_OWNER_LEASES_LOCK)
@@ -408,11 +411,27 @@ def start_owned_cron_scheduler(
             logger.error("Cron scheduler provider start rejected: ownership missing")
             return
         home = generation.home
+
+    start_kwargs = dict(kwargs)
+    try:
+        parameters = inspect.signature(provider.start).parameters.values()
+        supports_ready = any(
+            parameter.name == "_startup_ready"
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
+    except (TypeError, ValueError):
+        supports_ready = False
+    if supports_ready:
+        start_kwargs["_startup_ready"] = lambda: _mark_cron_scheduler_startup_ready(
+            provider
+        )
     token = None
     failed = False
     try:
         token = set_hermes_home_override(home)
-        provider.start(stop_event, **kwargs)
+        provider.start(stop_event, **start_kwargs)
+        _mark_cron_scheduler_startup_ready(provider)
     except BaseException:
         failed = True
         logger.error("Cron scheduler provider failed")
@@ -427,6 +446,7 @@ def start_owned_cron_scheduler(
         lease = None
         with _OWNER_LEASES_LOCK:
             generation.start_failed.set()
+            generation.condition.notify_all()
             generation.accepting = False
             if _ACTIVE_GENERATIONS.get(generation.home) is generation:
                 while generation.in_flight:
@@ -438,12 +458,39 @@ def start_owned_cron_scheduler(
             _release_owner_lease_handle(lease)
 
 
-def publish_cron_scheduler_generation(provider: "CronScheduler") -> bool:
+def _mark_cron_scheduler_startup_ready(provider: "CronScheduler") -> bool:
+    """Atomically mark a live owned generation ready for publication."""
+    with _OWNER_LEASES_LOCK:
+        generation = _OWNER_LEASES.get(id(provider))
+        if (
+            generation is None
+            or generation.provider is not provider
+            or generation.start_failed.is_set()
+        ):
+            return False
+        generation.start_ready.set()
+        generation.condition.notify_all()
+        return True
+
+
+def publish_cron_scheduler_generation(
+    provider: "CronScheduler",
+    *,
+    require_ready: bool = False,
+    startup_timeout: float = 30.0,
+) -> bool:
     """Publish only the generation that still owns its pinned home's lease."""
     with _OWNER_LEASES_LOCK:
         generation = _OWNER_LEASES.get(id(provider))
         if generation is None or generation.provider is not provider:
             return False
+        if require_ready:
+            deadline = time.monotonic() + max(0.0, startup_timeout)
+            while not generation.start_ready.is_set() and not generation.start_failed.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                generation.condition.wait(remaining)
         if generation.start_failed.is_set():
             return False
         if generation.home in _ACTIVE_GENERATIONS:
@@ -684,7 +731,16 @@ class InProcessCronScheduler(CronScheduler):
     def name(self) -> str:
         return "builtin"
 
-    def start(self, stop_event, *, adapters=None, loop=None, interval=60, can_dispatch=None):
+    def start(
+        self,
+        stop_event,
+        *,
+        adapters=None,
+        loop=None,
+        interval=60,
+        can_dispatch=None,
+        _startup_ready=None,
+    ):
         import logging
         from cron.scheduler import tick as cron_tick
         from cron.jobs import record_ticker_heartbeat
@@ -700,6 +756,8 @@ class InProcessCronScheduler(CronScheduler):
         # Heartbeat once before the first sleep so `hermes cron status` sees a
         # live ticker immediately after startup, not only after the first tick.
         record_ticker_heartbeat()
+        if _startup_ready is not None:
+            _startup_ready()
         while not stop_event.is_set():
             ok = False
             try:
@@ -714,7 +772,7 @@ class InProcessCronScheduler(CronScheduler):
                         can_dispatch=can_dispatch,
                     )
                 ok = True
-            except BaseException as e:
+            except BaseException:
                 # Catch BaseException (not just Exception) so a SystemExit from
                 # a misbehaving provider SDK / agent retry path does not kill
                 # the ticker thread silently (#32612). KeyboardInterrupt is
@@ -722,7 +780,7 @@ class InProcessCronScheduler(CronScheduler):
                 # stop_event (set by the main thread's signal handler), not by
                 # an exception in this daemon thread, so swallowing it and
                 # re-checking stop_event keeps shutdown clean.
-                logger.error("Cron tick error: %s", e, exc_info=True)
+                logger.error("Cron tick failed")
             # Record liveness every iteration; bump the success marker only on a
             # clean tick, so status can tell "alive but failing every tick" from
             # "actually firing jobs" (#32612, #32895).
