@@ -383,6 +383,47 @@ def test_equivalent_same_home_callers_share_snapshot_until_last_exit(
     assert "FIXTURE_SHARED_SECRET" not in os.environ
 
 
+def test_shared_profile_context_setup_failure_rolls_back_reference(
+    profile_homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agent.secret_scope as secret_scope
+    import hermes_constants
+
+    home, _ = profile_homes
+    marker = "synthetic-sensitive-profile-marker"
+    monkeypatch.setenv("FIXTURE_BASELINE", "outer")
+    errors: list[str] = []
+
+    with secret_scope.exact_profile_environment(
+        home, refresh=lambda _home: None, strict=True
+    ):
+        assert secret_scope._PROFILE_ENV_STATE["refs"] == 1
+
+        def fail_setup(_home):
+            raise RuntimeError(marker)
+
+        monkeypatch.setattr(hermes_constants, "set_hermes_home_override", fail_setup)
+
+        def second() -> None:
+            try:
+                with secret_scope.exact_profile_environment(
+                    home, refresh=lambda _home: None, strict=True
+                ):
+                    pytest.fail("failed context setup must not enter")
+            except RuntimeError as exc:
+                errors.append(str(exc))
+
+        thread = threading.Thread(target=second)
+        thread.start()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert secret_scope._PROFILE_ENV_STATE["refs"] == 1
+        assert errors == ["exact profile environment context setup failed"]
+        assert marker not in errors[0]
+
+    assert os.environ["FIXTURE_BASELINE"] == "outer"
+
+
 @pytest.mark.parametrize(
     ("second_strict", "second_model"),
     [(False, "same-model"), (True, "different-model")],
