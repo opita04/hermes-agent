@@ -658,6 +658,7 @@ def test_omitted_owner_desktop_only_path_dispatches(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX subprocess lease regression")
+@pytest.mark.live_system_guard_bypass
 def test_omitted_owner_gateway_desktop_processes_admit_exactly_one_and_crash_recovers(
     tmp_path,
 ):
@@ -752,6 +753,7 @@ sys.stdin.readline()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX subprocess lease regression")
+@pytest.mark.live_system_guard_bypass
 @pytest.mark.parametrize("owner", ["gateway", "desktop"])
 def test_explicit_owner_same_runtime_process_generations_contend(tmp_path, owner):
     """Explicit policy never bypasses the exact-home OS lease."""

@@ -3311,6 +3311,7 @@ class TestWebServerEndpoints:
             return original_read_text(path_self, *args, **kwargs)
 
         monkeypatch.setattr(ws, "WEB_DIST", dist)
+        monkeypatch.delenv("HERMES_SERVE_HEADLESS", raising=False)
         monkeypatch.setattr(Path, "read_text", tracking_read_text)
         spa_app = FastAPI()
         ws.mount_spa(spa_app)
@@ -4195,6 +4196,7 @@ class TestNewEndpoints:
         # launchctl/systemctl on the host.
         import hermes_cli.profiles as profiles_mod
         monkeypatch.setattr(profiles_mod, "_cleanup_gateway_service", lambda *a, **kw: None)
+        monkeypatch.setattr(profiles_mod, "_profile_bound_backend_pids", lambda *a, **kw: [])
 
         created = self.client.post("/api/profiles", json={"name": "test-prof"})
         assert created.status_code == 200
@@ -6288,6 +6290,7 @@ class TestThemeBootstrapCSS:
             encoding="utf-8",
         )
         monkeypatch.setattr(ws, "WEB_DIST", dist)
+        monkeypatch.delenv("HERMES_SERVE_HEADLESS", raising=False)
         spa_app = FastAPI()
         ws.mount_spa(spa_app)
         return TestClient(spa_app)
@@ -7204,7 +7207,7 @@ class TestPtyWebSocket:
         relative_python = Path(".review-venv") / "bin" / Path(sys.executable).name
         python_path = tmp_path / relative_python
         python_path.parent.mkdir(parents=True)
-        os.link(sys.executable, python_path)
+        shutil.copy2(sys.executable, python_path)
         monkeypatch.setenv("HERMES_CWD", str(tmp_path))
         monkeypatch.setenv("HERMES_PYTHON", str(relative_python))
         monkeypatch.setattr(
@@ -7226,7 +7229,7 @@ class TestPtyWebSocket:
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         executable = bin_dir / command
-        os.link(sys.executable, executable)
+        shutil.copy2(sys.executable, executable)
         env = {
             "HERMES_CWD": str(tmp_path),
             "HERMES_PYTHON": command,
