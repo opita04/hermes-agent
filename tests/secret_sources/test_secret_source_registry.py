@@ -270,6 +270,30 @@ class TestApplyAll:
         assert report.sources[0].result.error == "secret fetch failed"
         assert marker not in report.sources[0].result.error
 
+    @pytest.mark.parametrize(
+        "hook_name",
+        ["is_enabled", "protected_env_vars", "override_existing"],
+    )
+    def test_strict_policy_hook_failure_is_generic_and_fail_closed(
+        self, tmp_path, monkeypatch, hook_name
+    ):
+        marker = "synthetic-sensitive-policy-marker"
+        source = _make_source(name="policy", secrets={"A": "1"})
+
+        def _terminate(*_args, **_kwargs):
+            raise SystemExit(marker)
+
+        monkeypatch.setattr(source, hook_name, _terminate)
+        reg.register_source(source)
+        with pytest.raises(RuntimeError) as raised:
+            reg.apply_all(
+                {"policy": {"enabled": True}},
+                tmp_path,
+                environ={},
+                strict=True,
+            )
+        assert marker not in str(raised.value)
+
     def test_wrong_return_type_contained(self, tmp_path):
         reg.register_source(
             _make_source(name="liar", fetch_fn=lambda cfg, home: {"not": "a result"})
