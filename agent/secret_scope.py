@@ -457,12 +457,23 @@ def exact_profile_environment(
                 except BaseException:
                     os.environ.clear()
                     os.environ.update(outer_env)
+                    cleanup_failed = False
                     if env_home_token is not None:
-                        _PROFILE_ENV_HOME.reset(env_home_token)
+                        try:
+                            _PROFILE_ENV_HOME.reset(env_home_token)
+                        except BaseException:
+                            cleanup_failed = True
                     if home_token is not None:
-                        reset_hermes_home_override(home_token)
+                        try:
+                            reset_hermes_home_override(home_token)
+                        except BaseException:
+                            cleanup_failed = True
                     _PROFILE_ENV_CHANGED.notify_all()
-                    raise
+                    if cleanup_failed:
+                        raise RuntimeError(
+                            "exact profile environment setup cleanup failed"
+                        ) from None
+                    raise RuntimeError("exact profile environment setup failed") from None
                 break
 
             if (
@@ -478,24 +489,59 @@ def exact_profile_environment(
 
             _PROFILE_ENV_CHANGED.wait()
 
-    secret_token = set_secret_scope(scope)
+    try:
+        secret_token = set_secret_scope(scope)
+    except BaseException:
+        if env_home_token is not None:
+            try:
+                _PROFILE_ENV_HOME.reset(env_home_token)
+            except BaseException:
+                pass
+        if home_token is not None:
+            try:
+                reset_hermes_home_override(home_token)
+            except BaseException:
+                pass
+        with _PROFILE_ENV_CHANGED:
+            state = _PROFILE_ENV_STATE
+            if state is not None and state["home"] == canonical_home:
+                state["refs"] -= 1
+                if state["refs"] == 0:
+                    os.environ.clear()
+                    os.environ.update(state["outer_env"])
+                    _PROFILE_ENV_STATE = None
+                    _PROFILE_ENV_CHANGED.notify_all()
+        raise RuntimeError("exact profile secret scope setup failed") from None
     try:
         yield scope
     finally:
+        cleanup_failed = False
         if secret_token is not None:
-            reset_secret_scope(secret_token)
+            try:
+                reset_secret_scope(secret_token)
+            except BaseException:
+                cleanup_failed = True
         if env_home_token is not None:
-            _PROFILE_ENV_HOME.reset(env_home_token)
+            try:
+                _PROFILE_ENV_HOME.reset(env_home_token)
+            except BaseException:
+                cleanup_failed = True
         if home_token is not None:
-            reset_hermes_home_override(home_token)
+            try:
+                reset_hermes_home_override(home_token)
+            except BaseException:
+                cleanup_failed = True
         with _PROFILE_ENV_CHANGED:
             state = _PROFILE_ENV_STATE
             if state is None or state["home"] != canonical_home:
-                raise RuntimeError("exact profile environment lifetime lost its active state")
-            state["refs"] -= 1
-            if state["refs"] == 0:
-                os.environ.clear()
-                os.environ.update(state["outer_env"])
-                _PROFILE_ENV_STATE = None
-                _PROFILE_ENV_CHANGED.notify_all()
+                cleanup_failed = True
+            else:
+                state["refs"] -= 1
+                if state["refs"] == 0:
+                    os.environ.clear()
+                    os.environ.update(state["outer_env"])
+                    _PROFILE_ENV_STATE = None
+                    _PROFILE_ENV_CHANGED.notify_all()
+        if cleanup_failed:
+            raise RuntimeError("exact profile environment cleanup failed") from None
 

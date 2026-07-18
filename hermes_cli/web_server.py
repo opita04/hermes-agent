@@ -148,12 +148,18 @@ def _start_desktop_cron_ticker(
     stop_event: "threading.Event", interval: int = 60, *, provider: Any = None
 ) -> None:
     """Run the resolved provider for an explicitly owned Desktop ticker."""
+    owned_provider = provider is not None
     if provider is None:
         from cron.scheduler_provider import resolve_cron_scheduler
 
         provider = resolve_cron_scheduler()
     _log.info("Desktop cron scheduler started (provider=%s, interval=%ds)", provider.name, interval)
-    provider.start(stop_event, interval=interval)
+    if not owned_provider:
+        provider.start(stop_event, interval=interval)
+        return
+    from cron.scheduler_provider import start_owned_cron_scheduler
+
+    start_owned_cron_scheduler(provider, stop_event, interval=interval)
 
 
 def _start_desktop_cron_scheduler_if_owned() -> tuple[
@@ -262,8 +268,8 @@ async def _stop_desktop_cron_scheduler(
     stop_event.set()
     try:
         provider.stop()
-    except BaseException as exc:  # noqa: BLE001 — cleanup attempts are independent
-        _log.debug("Desktop cron provider stop() error: %s", exc)
+    except BaseException:
+        _log.debug("Desktop cron provider stop failed")
 
     loop = asyncio.get_running_loop()
     join_future = loop.run_in_executor(None, thread.join, timeout)
