@@ -801,10 +801,10 @@ sys.stdin.readline()
             process.communicate(timeout=10)
 
 
-def test_reserved_callback_is_rejected_at_pause_before_provider_invocation(
+def test_reserved_callback_is_honored_after_pause_before_provider_invocation(
     tmp_path, monkeypatch
 ):
-    """Handoff drains a queued reservation and fences provider invocation."""
+    """An already accepted callback drains before its generation releases."""
     from cron import scheduler_provider as sp
 
     invoked = []
@@ -826,12 +826,9 @@ def test_reserved_callback_is_rejected_at_pause_before_provider_invocation(
     def queued_callback():
         paused.set()
         assert resume.wait(timeout=5)
-        try:
-            reservation.invoke(lambda provider: invoked.append(provider))
-        except RuntimeError:
-            result.append("rejected")
-        finally:
-            reservation.close()
+        reservation.invoke(lambda provider: invoked.append(provider))
+        result.append("invoked")
+        reservation.close()
 
     worker = threading.Thread(target=queued_callback)
     worker.start()
@@ -843,8 +840,8 @@ def test_reserved_callback_is_rejected_at_pause_before_provider_invocation(
 
     resume.set()
     worker.join(timeout=5)
-    assert result == ["rejected"]
-    assert invoked == []
+    assert result == ["invoked"]
+    assert invoked == [old_provider]
     assert sp.drain_cron_scheduler_callbacks(old_provider, 1)
     assert sp.release_cron_scheduler_ownership(old_provider)
 
@@ -877,6 +874,58 @@ def test_generation_teardown_uses_pinned_home_after_runtime_home_changes(
     lease = sp._acquire_scheduler_owner_lease(home_a)
     assert lease is not None
     sp._release_owner_lease_handle(lease)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stable-authority regression")
+def test_replacing_entire_home_does_not_split_scheduler_authority(tmp_path):
+    from cron import scheduler_provider as sp
+
+    home = tmp_path / "profile"
+    home.mkdir()
+    first = sp._acquire_scheduler_owner_lease(home)
+    assert first is not None
+    moved = tmp_path / "profile-old"
+    home.rename(moved)
+    home.mkdir()
+    try:
+        assert sp._acquire_scheduler_owner_lease(home) is None
+    finally:
+        sp._release_owner_lease_handle(first)
+    replacement = sp._acquire_scheduler_owner_lease(home)
+    assert replacement is not None
+    sp._release_owner_lease_handle(replacement)
+
+
+def test_reservation_close_waits_for_active_invocation(tmp_path, monkeypatch):
+    from cron import scheduler_provider as sp
+
+    provider = object()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(sp, "resolve_cron_scheduler", lambda: provider)
+    assert sp.resolve_owned_cron_scheduler("gateway", config={}) is provider
+    assert sp.publish_cron_scheduler_generation(provider)
+    reservation = sp.reserve_active_cron_scheduler()
+    assert reservation is not None
+
+    entered = threading.Event()
+    finish = threading.Event()
+    invoke_thread = threading.Thread(
+        target=lambda: reservation.invoke(
+            lambda _provider: (entered.set(), finish.wait(timeout=5))
+        )
+    )
+    invoke_thread.start()
+    assert entered.wait(timeout=5)
+    close_thread = threading.Thread(target=reservation.close)
+    close_thread.start()
+    close_thread.join(timeout=0.05)
+    assert close_thread.is_alive()
+    finish.set()
+    invoke_thread.join(timeout=5)
+    close_thread.join(timeout=5)
+    assert not close_thread.is_alive()
+    assert sp.stop_accepting_cron_scheduler_callbacks(provider)
+    assert sp.release_cron_scheduler_ownership(provider)
 
 
 def test_reservation_handoff_closes_after_worker_baseexception(tmp_path, monkeypatch):

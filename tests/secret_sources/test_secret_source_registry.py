@@ -254,7 +254,21 @@ class TestApplyAll:
         env: dict = {}
         report = reg.apply_all({"buggy": {"enabled": True}}, tmp_path, environ=env)
         assert report.sources[0].result.error_kind is ErrorKind.INTERNAL
-        assert "plugin bug" in report.sources[0].result.error
+        assert report.sources[0].result.error == "secret fetch failed"
+        assert "plugin bug" not in report.sources[0].result.error
+
+    def test_system_exit_fetch_is_contained_without_value_disclosure(self, tmp_path):
+        marker = "synthetic-sensitive-marker"
+
+        def _explode(cfg, home):
+            raise SystemExit(marker)
+
+        reg.register_source(_make_source(name="terminating", fetch_fn=_explode))
+        report = reg.apply_all(
+            {"terminating": {"enabled": True}}, tmp_path, environ={}
+        )
+        assert report.sources[0].result.error == "secret fetch failed"
+        assert marker not in report.sources[0].result.error
 
     def test_wrong_return_type_contained(self, tmp_path):
         reg.register_source(

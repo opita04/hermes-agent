@@ -2684,8 +2684,8 @@ def _with_exact_cron_environment(*, failure_result):
                     strict=True,
                 ):
                     return func(*args, **kwargs)
-            except Exception as exc:
-                logger.error("Cron exact-profile refresh failed closed: %s", exc)
+            except BaseException:
+                logger.error("Cron exact-profile refresh failed closed")
                 return failure_result()
 
         return wrapped

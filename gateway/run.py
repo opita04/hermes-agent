@@ -21284,6 +21284,7 @@ def _start_gateway_cron_scheduler_if_owned(runner, stop_event, loop):
     from cron.scheduler_provider import (
         InProcessCronScheduler,
         resolve_owned_cron_scheduler,
+        start_owned_cron_scheduler,
     )
 
     provider = resolve_owned_cron_scheduler("gateway")
@@ -21297,8 +21298,8 @@ def _start_gateway_cron_scheduler_if_owned(runner, stop_event, loop):
             runner._draining or runner._external_drain_active
         )
     thread = threading.Thread(
-        target=provider.start,
-        args=(stop_event,),
+        target=start_owned_cron_scheduler,
+        args=(provider, stop_event),
         kwargs=start_kwargs,
         daemon=True,
         name="cron-scheduler",
@@ -21315,9 +21316,11 @@ def _start_gateway_cron_scheduler_if_owned(runner, stop_event, loop):
             provider.stop()
         except BaseException:
             pass
+        thread.join(65.0)
         from cron.scheduler_provider import release_cron_scheduler_ownership
 
-        release_cron_scheduler_ownership(provider)
+        if not thread.is_alive():
+            release_cron_scheduler_ownership(provider)
         raise
     return provider, thread
 
