@@ -290,3 +290,52 @@ async def test_start_gateway_does_not_start_cron_after_aborted_startup(tmp_path,
 
     assert exc.value.code == GATEWAY_SERVICE_RESTART_EXIT_CODE
     assert cron_started is False
+
+
+@pytest.mark.asyncio
+async def test_start_gateway_stops_runner_when_cron_startup_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    stopped = False
+
+    class StartedRunner:
+        def __init__(self, config):
+            self.config = config
+            self.adapters = {}
+            self._running = True
+            self._draining = False
+            self._external_drain_active = False
+            self.should_exit_cleanly = False
+            self.should_exit_with_failure = False
+            self.exit_reason = None
+            self.exit_code = None
+
+        async def start(self):
+            return True
+
+        async def stop(self):
+            nonlocal stopped
+            stopped = True
+            self._running = False
+
+    monkeypatch.setattr("gateway.status.get_running_pid", lambda: None)
+    monkeypatch.setattr("gateway.status.acquire_gateway_runtime_lock", lambda: True)
+    monkeypatch.setattr("gateway.status.write_pid_file", lambda: None)
+    monkeypatch.setattr("gateway.status.remove_pid_file", lambda: None)
+    monkeypatch.setattr("gateway.status.release_gateway_runtime_lock", lambda: None)
+    monkeypatch.setattr("tools.skills_sync.sync_skills", lambda quiet=True: None)
+    monkeypatch.setattr("hermes_logging.setup_logging", lambda hermes_home, mode: None)
+    monkeypatch.setattr("gateway.run.GatewayRunner", StartedRunner)
+    monkeypatch.setattr(
+        "gateway.run._start_gateway_cron_scheduler_if_owned",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("fixture scheduler publication failure")
+        ),
+    )
+    monkeypatch.setattr("gateway.run._teardown_gateway_cron_scheduler", AsyncMock())
+
+    result = await gateway_run.start_gateway(
+        config=GatewayConfig(), replace=False, verbosity=None
+    )
+
+    assert result is False
+    assert stopped is True

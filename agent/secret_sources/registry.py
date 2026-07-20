@@ -243,7 +243,10 @@ def _fetch_with_timeout(
             res.error_kind = ErrorKind.INTERNAL
             return res
     finally:
-        executor.shutdown(wait=False)
+        # Strict profile refresh runs while the process-global environment is
+        # temporarily replaced. Do not restore or switch profiles while a
+        # timed-out source can still read or mutate that environment.
+        executor.shutdown(wait=strict, cancel_futures=True)
 
     if not isinstance(result, FetchResult):
         res = FetchResult()

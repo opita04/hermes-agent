@@ -107,9 +107,10 @@ def test_invalid_scheduler_owner_fails_closed_without_logging_value(invalid, cap
 
 
 def test_default_config_uses_safe_auto_owner():
+    from cron.scheduler_provider import resolve_cron_scheduler_owner
     from hermes_cli.config import DEFAULT_CONFIG
 
-    assert DEFAULT_CONFIG["cron"]["scheduler_owner"] == "auto"
+    assert resolve_cron_scheduler_owner(config=DEFAULT_CONFIG) == "gateway"
 
 
 @pytest.mark.parametrize(

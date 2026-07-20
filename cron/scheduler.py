@@ -2677,16 +2677,29 @@ def _with_exact_cron_environment(*, failure_result):
         def wrapped(*args, **kwargs):
             from agent.secret_scope import exact_profile_environment
 
+            manager = exact_profile_environment(
+                _get_hermes_home(),
+                refresh=_refresh_cron_runtime_secrets,
+                strict=True,
+            )
             try:
-                with exact_profile_environment(
-                    _get_hermes_home(),
-                    refresh=_refresh_cron_runtime_secrets,
-                    strict=True,
-                ):
-                    return func(*args, **kwargs)
+                manager.__enter__()
             except BaseException:
                 logger.error("Cron exact-profile refresh failed closed")
                 return failure_result()
+
+            try:
+                result = func(*args, **kwargs)
+            except BaseException:
+                manager.__exit__(*sys.exc_info())
+                raise
+
+            try:
+                manager.__exit__(None, None, None)
+            except BaseException:
+                logger.error("Cron exact-profile cleanup failed closed")
+                return failure_result()
+            return result
 
         return wrapped
 

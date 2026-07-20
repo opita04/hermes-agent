@@ -22882,12 +22882,14 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # Both gateway and Desktop consult the same ownership helper so only one
     # long-running runtime dispatches this profile's cron registry.
     cron_stop = threading.Event()
-    cron_provider, cron_thread = _start_gateway_cron_scheduler_if_owned(
-        runner, cron_stop, asyncio.get_running_loop()
-    )
-
+    cron_provider = None
+    cron_thread = None
     housekeeping_thread = None
     try:
+        cron_provider, cron_thread = _start_gateway_cron_scheduler_if_owned(
+            runner, cron_stop, asyncio.get_running_loop()
+        )
+
         # Gateway-only periodic housekeeping (channel dir, cache cleanup, paste
         # sweep, curator) — independent from scheduler ownership.
         housekeeping_thread = threading.Thread(
@@ -22909,6 +22911,10 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         # Every exit from wait_for_shutdown (normal, exception, cancellation,
         # SystemExit) crosses the scheduler teardown finally below.
         await runner.wait_for_shutdown()
+    except Exception as exc:
+        logger.error("Gateway runtime startup failed: %s", exc)
+        await runner.stop()
+        return False
     finally:
         await _teardown_gateway_cron_scheduler(
             cron_provider, cron_thread, cron_stop, housekeeping_thread

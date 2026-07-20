@@ -119,6 +119,9 @@ def test_exact_profile_environments_serialize_full_lifecycle_and_reject_cross_ho
     with exact_profile_environment(home_a):
         with exact_profile_environment(home_a):
             assert get_secret("FIXTURE_OWNER") is None
+        with pytest.raises(RuntimeError, match="refresh contract"):
+            with exact_profile_environment(home_a, strict=True):
+                pytest.fail("nested strictness change must fail before entering")
         with pytest.raises(RuntimeError, match="cannot change HERMES_HOME"):
             with exact_profile_environment(home_b):
                 pytest.fail("cross-home nesting must fail before entering")
@@ -327,6 +330,54 @@ def test_exact_profile_capture_admits_only_explicit_runtime_inputs(
                 scope["FOREIGN_PROFILE_API_KEY"] = "mutation"  # type: ignore[index]
     finally:
         clear_env_passthrough()
+
+
+def test_profile_subprocess_env_excludes_kanban_worker_authority(
+    profile_homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent.secret_scope import exact_profile_environment, profile_subprocess_env
+
+    home, _ = profile_homes
+    monkeypatch.setenv("HERMES_KANBAN_DB", "/fixture/kanban.db")
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "fixture-board")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_parent_worker")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "run-parent")
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "claim-parent")
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", "/fixture/worker")
+    monkeypatch.setenv("HERMES_KANBAN_BRANCH", "worker/parent")
+    monkeypatch.setenv("HERMES_KANBAN_GOAL_MODE", "1")
+
+    with exact_profile_environment(home, refresh=lambda _home: None):
+        child = profile_subprocess_env()
+
+    assert child["HERMES_KANBAN_DB"] == "/fixture/kanban.db"
+    assert child["HERMES_KANBAN_BOARD"] == "fixture-board"
+    for name in (
+        "HERMES_KANBAN_TASK",
+        "HERMES_KANBAN_RUN_ID",
+        "HERMES_KANBAN_CLAIM_LOCK",
+        "HERMES_KANBAN_WORKSPACE",
+        "HERMES_KANBAN_BRANCH",
+        "HERMES_KANBAN_GOAL_MODE",
+    ):
+        assert name not in child
+
+
+def test_exact_cron_wrapper_does_not_relabel_job_body_exception(
+    profile_homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cron.scheduler as scheduler
+
+    home, _ = profile_homes
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: home)
+    monkeypatch.setattr(scheduler, "_refresh_cron_runtime_secrets", lambda _home: None)
+
+    @scheduler._with_exact_cron_environment(failure_result=lambda: "refresh-failed")
+    def fail_in_body():
+        raise KeyboardInterrupt("fixture body interruption")
+
+    with pytest.raises(KeyboardInterrupt, match="fixture body interruption"):
+        fail_in_body()
 
 
 def test_equivalent_same_home_callers_share_snapshot_until_last_exit(

@@ -119,11 +119,14 @@ _GLOBAL_ENV_EXACT = frozenset({
     # OS / interpreter
     "PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "PWD", "SHELL", "TMPDIR",
     "VIRTUAL_ENV", "PYTHONPATH", "SSL_CERT_FILE",
-    # Kanban paths (per-board, not per-profile-secret)
+    # Kanban paths (per-board, not worker authority)
     "HERMES_KANBAN_DB", "HERMES_KANBAN_WORKSPACES_ROOT", "HERMES_KANBAN_BOARD",
+    "HERMES_KANBAN_HOME", "HERMES_KANBAN_ATTACHMENTS_ROOT",
+    "HERMES_KANBAN_LOGS_ROOT", "HERMES_KANBAN_BUSY_TIMEOUT_MS",
+    "HERMES_KANBAN_CLAIM_TTL_SECONDS", "HERMES_KANBAN_CRASH_GRACE_SECONDS",
+    "HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS",
 })
 _GLOBAL_ENV_PREFIXES = (
-    "HERMES_KANBAN_",
     "HERMES_TELEGRAM_",   # tuning knobs (batch delays, fallback toggles) — NOT the token
     "TERMINAL_",          # terminal/sandbox backend settings
 )
@@ -348,6 +351,11 @@ def exact_profile_environment(
     if active_home is not None and active_home != canonical_home:
         raise RuntimeError("nested profile environment cannot change HERMES_HOME")
     if active_home == canonical_home:
+        state = _PROFILE_ENV_STATE
+        if state is None or state["strict"] != bool(strict):
+            raise RuntimeError(
+                "nested profile environment cannot change the refresh contract"
+            )
         scope = current_secret_scope()
         if scope is None:
             raise RuntimeError("active profile environment has no secret scope")
@@ -554,4 +562,3 @@ def exact_profile_environment(
             _PROFILE_ENV_CHANGED.notify_all()
         if cleanup_failed:
             raise RuntimeError("exact profile environment cleanup failed") from None
-
